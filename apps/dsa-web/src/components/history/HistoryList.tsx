@@ -17,7 +17,10 @@ interface HistoryListProps {
   onLoadMore: () => void;
   onToggleItemSelection: (recordId: number) => void;
   onToggleSelectAll: () => void;
-  onDeleteSelected: () => void;
+  onDeleteAllVisible: () => void;
+  onAddAllVisibleToTrackPool: () => void;
+  addAllToTrackPoolCount?: number;
+  isAddingAllToTrackPool?: boolean;
   className?: string;
 }
 
@@ -37,7 +40,10 @@ export const HistoryList: React.FC<HistoryListProps> = ({
   onLoadMore,
   onToggleItemSelection,
   onToggleSelectAll,
-  onDeleteSelected,
+  onDeleteAllVisible,
+  onAddAllVisibleToTrackPool,
+  addAllToTrackPoolCount = 0,
+  isAddingAllToTrackPool = false,
   className = '',
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -112,9 +118,9 @@ export const HistoryList: React.FC<HistoryListProps> = ({
           />
 
           {items.length > 0 && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <label
-                className="flex flex-1 cursor-pointer items-center gap-2 rounded-lg px-2 py-1"
+                className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1"
                 htmlFor={selectAllId}
               >
                 <input
@@ -123,21 +129,37 @@ export const HistoryList: React.FC<HistoryListProps> = ({
                   type="checkbox"
                   checked={allVisibleSelected}
                   onChange={onToggleSelectAll}
-                  disabled={isDeleting}
-                  aria-label="全选当前已加载历史记录"
+                  disabled={isDeleting || isAddingAllToTrackPool}
+                  aria-label="全部选中当前已加载历史记录"
                   className="history-select-all-checkbox h-3.5 w-3.5 cursor-pointer bg-transparent accent-primary focus:ring-primary/30 disabled:opacity-50"
                 />
-                <span className="text-[11px] text-muted-text select-none">全选当前</span>
+                <span className="text-[11px] text-muted-text select-none">全部</span>
               </label>
               <Button
                 variant="danger-subtle"
                 size="xsm"
-                onClick={onDeleteSelected}
-                disabled={selectedCount === 0 || isDeleting}
+                onClick={onDeleteAllVisible}
+                disabled={isDeleting || isAddingAllToTrackPool}
                 isLoading={isDeleting}
                 className="history-batch-delete-button disabled:!border-transparent disabled:!bg-transparent"
               >
-                {isDeleting ? '删除中' : '删除'}
+                {isDeleting ? '删除中' : '删除全部'}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xsm"
+                onClick={onAddAllVisibleToTrackPool}
+                disabled={
+                  addAllToTrackPoolCount === 0
+                  || isDeleting
+                  || isAddingAllToTrackPool
+                }
+                isLoading={isAddingAllToTrackPool}
+                loadingText="入池中"
+              >
+                {isAddingAllToTrackPool
+                  ? '入池中'
+                  : `加入跟踪池${addAllToTrackPoolCount > 0 ? ` (${addAllToTrackPoolCount})` : ''}`}
               </Button>
             </div>
           )}

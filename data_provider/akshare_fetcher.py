@@ -1483,8 +1483,29 @@ class AkshareFetcher(BaseFetcher):
             logger.info(f"[API调用] ak.stock_cyq_em(symbol={stock_code}) 获取筹码分布...")
             import time as _time
             api_start = _time.time()
-            
-            df = ak.stock_cyq_em(symbol=stock_code)
+
+            df = None
+            last_exc: Optional[Exception] = None
+            for attempt in range(1, 4):
+                if attempt > 1:
+                    backoff = min(8.0, self.sleep_min * attempt)
+                    logger.info(
+                        "[筹码分布] %s 第 %s 次重试，休眠 %.1fs",
+                        stock_code,
+                        attempt,
+                        backoff,
+                    )
+                    time.sleep(backoff)
+                    self._set_random_user_agent()
+                    self._enforce_rate_limit()
+                try:
+                    df = ak.stock_cyq_em(symbol=stock_code)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+            if df is None and last_exc is not None:
+                raise last_exc
             
             api_elapsed = _time.time() - api_start
             
@@ -1556,69 +1577,81 @@ class AkshareFetcher(BaseFetcher):
 
     def get_main_indices(self, region: str = "cn") -> Optional[List[Dict[str, Any]]]:
         """
-        获取主要指数实时行情 (新浪接口)，仅支持 A 股
+        获取主要指数实时行情，仅支持 A 股。
+
+        数据源优先级：
+        1. 东财接口 (ak.stock_zh_index_spot_em)
+        2. 新浪接口 (ak.stock_zh_index_spot_sina)
         """
         if region != "cn":
             return None
         import akshare as ak
 
-        # 主要指数代码映射
         indices_map = {
-            'sh000001': '上证指数',
-            'sz399001': '深证成指',
-            'sz399006': '创业板指',
-            'sh000688': '科创50',
-            'sh000016': '上证50',
-            'sh000300': '沪深300',
+            "000001": ("sh000001", "上证指数"),
+            "399001": ("sz399001", "深证成指"),
+            "399006": ("sz399006", "创业板指"),
+            "000688": ("sh000688", "科创50"),
+            "000016": ("sh000016", "上证50"),
+            "000300": ("sh000300", "沪深300"),
         }
 
-        try:
-            self._set_random_user_agent()
-            self._enforce_rate_limit()
-
-            # 使用 akshare 获取指数行情（新浪财经接口）
-            df = ak.stock_zh_index_spot_sina()
-
-            results = []
-            if df is not None and not df.empty:
-                for code, name in indices_map.items():
-                    # 查找对应指数
-                    row = df[df['代码'] == code]
-                    if row.empty:
-                        # 尝试带前缀查找
-                        row = df[df['代码'].str.contains(code)]
-
-                    if not row.empty:
-                        row = row.iloc[0]
-                        current = safe_float(row.get('最新价', 0))
-                        prev_close = safe_float(row.get('昨收', 0))
-                        high = safe_float(row.get('最高', 0))
-                        low = safe_float(row.get('最低', 0))
-
-                        # 计算振幅
-                        amplitude = 0.0
-                        if prev_close > 0:
-                            amplitude = (high - low) / prev_close * 100
-
-                        results.append({
-                            'code': code,
-                            'name': name,
-                            'current': current,
-                            'change': safe_float(row.get('涨跌额', 0)),
-                            'change_pct': safe_float(row.get('涨跌幅', 0)),
-                            'open': safe_float(row.get('今开', 0)),
-                            'high': high,
-                            'low': low,
-                            'prev_close': prev_close,
-                            'volume': safe_float(row.get('成交量', 0)),
-                            'amount': safe_float(row.get('成交额', 0)),
-                            'amplitude': amplitude,
-                        })
+        def _rows_from_df(df: pd.DataFrame) -> List[Dict[str, Any]]:
+            results: List[Dict[str, Any]] = []
+            if df is None or df.empty:
+                return results
+            code_col = "代码" if "代码" in df.columns else None
+            if not code_col:
+                return results
+            code_series = df[code_col].astype(str).str.replace(r"\D", "", regex=True).str[-6:].str.zfill(6)
+            for digits, (legacy_code, name) in indices_map.items():
+                row = df[code_series == digits]
+                if row.empty:
+                    continue
+                item = row.iloc[0]
+                current = safe_float(item.get("最新价", 0))
+                prev_close = safe_float(item.get("昨收", 0))
+                if prev_close <= 0:
+                    prev_close = current - safe_float(item.get("涨跌额", 0))
+                high = safe_float(item.get("最高", 0))
+                low = safe_float(item.get("最低", 0))
+                amplitude = safe_float(item.get("振幅", 0))
+                if amplitude == 0.0 and prev_close > 0:
+                    amplitude = (high - low) / prev_close * 100
+                results.append(
+                    {
+                        "code": legacy_code,
+                        "name": name,
+                        "current": current,
+                        "change": safe_float(item.get("涨跌额", 0)),
+                        "change_pct": safe_float(item.get("涨跌幅", 0)),
+                        "open": safe_float(item.get("今开", item.get("开盘", 0))),
+                        "high": high,
+                        "low": low,
+                        "prev_close": prev_close,
+                        "volume": safe_float(item.get("成交量", 0)),
+                        "amount": safe_float(item.get("成交额", 0)),
+                        "amplitude": amplitude,
+                    }
+                )
             return results
 
-        except Exception as e:
-            logger.error(f"[Akshare] 获取指数行情失败: {e}")
-            return None
+        for api_name, api_call in (
+            ("东财", ak.stock_zh_index_spot_em),
+            ("新浪", ak.stock_zh_index_spot_sina),
+        ):
+            try:
+                self._set_random_user_agent()
+                self._enforce_rate_limit()
+                logger.info("[API调用] ak.%s() 获取指数行情...", api_call.__name__)
+                df = api_call()
+                results = _rows_from_df(df)
+                if results:
+                    return results
+            except Exception as e:
+                logger.warning(f"[Akshare] {api_name}指数行情失败: {e}")
+        logger.error("[Akshare] 获取指数行情失败: 东财与新浪均不可用")
+        return None
 
     def get_market_stats(self) -> Optional[Dict[str, Any]]:
         """
@@ -1737,6 +1770,26 @@ class AkshareFetcher(BaseFetcher):
             'limit_down_count': limit_down_count,
             'total_amount': 0.0,
         }
+
+        pct_col = next(
+            (c for c in ('涨跌幅', 'pct_chg', 'changepercent') if c in df.columns),
+            None,
+        )
+        if pct_col and code_col:
+            breadth_df = df[[code_col, pct_col]].copy()
+            breadth_df[pct_col] = pd.to_numeric(breadth_df[pct_col], errors='coerce')
+            breadth_df = breadth_df.dropna(subset=[pct_col])
+            if not breadth_df.empty:
+                stats['median_change_pct'] = float(breadth_df[pct_col].median())
+                stats['mean_change_pct'] = float(breadth_df[pct_col].mean())
+                pure_codes = breadth_df[code_col].astype(str).map(normalize_stock_code)
+                main_board = breadth_df[
+                    ~pure_codes.str.startswith(('300', '301', '688', '8', '4'))
+                ]
+                if not main_board.empty:
+                    stats['main_board_median_change_pct'] = float(
+                        main_board[pct_col].median()
+                    )
         
         # 成交额统计
         if amount_col and amount_col in df.columns:

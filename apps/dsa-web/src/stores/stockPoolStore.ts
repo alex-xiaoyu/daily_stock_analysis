@@ -62,6 +62,7 @@ export interface StockPoolState {
   selectHistoryItem: (recordId: number) => Promise<void>;
   toggleHistorySelection: (recordId: number) => void;
   toggleSelectAllVisible: () => void;
+  deleteAllVisibleHistory: () => Promise<void>;
   deleteSelectedHistory: () => Promise<void>;
   submitAnalysis: (options?: SubmitAnalysisOptions) => Promise<void>;
   setNotify: (notify: boolean) => void;
@@ -266,6 +267,40 @@ export const useStockPoolStore = create<StockPoolState>((set, get) => ({
         ? selectedIds.filter((id) => !visibleSet.has(id))
         : Array.from(new Set([...selectedIds, ...visibleIds])),
     });
+  },
+
+  deleteAllVisibleHistory: async () => {
+    const state = get();
+    const recordIds = state.historyItems.map((item) => item.id);
+    if (recordIds.length === 0 || state.isDeletingHistory) {
+      return;
+    }
+
+    set({ isDeletingHistory: true });
+    try {
+      await historyApi.deleteRecords(recordIds);
+
+      const deletedIds = new Set(recordIds);
+      const selectedWasDeleted = state.selectedReport?.meta.id !== undefined
+        && deletedIds.has(state.selectedReport.meta.id);
+
+      set({ selectedHistoryIds: [] });
+
+      const freshPage = await fetchHistory(get, set, { reset: true });
+
+      if (selectedWasDeleted) {
+        const nextItem = freshPage?.items?.[0];
+        if (nextItem) {
+          await get().selectHistoryItem(nextItem.id);
+        } else {
+          set({ selectedReport: null });
+        }
+      }
+    } catch (error) {
+      set({ error: getParsedApiError(error) });
+    } finally {
+      set({ isDeletingHistory: false });
+    }
   },
 
   deleteSelectedHistory: async () => {

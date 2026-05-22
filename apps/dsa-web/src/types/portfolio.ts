@@ -19,6 +19,21 @@ export interface PortfolioAccountListResponse {
   accounts: PortfolioAccountItem[];
 }
 
+export interface PortfolioHoldingsSyncResponse {
+  ok: boolean;
+  message: string;
+  accountId?: number | null;
+  accountName?: string | null;
+  tradeDate?: string | null;
+  positionCount: number;
+  totalCost?: number | null;
+  cashDepositAdded: boolean;
+  snapshotRefreshed: boolean;
+  insertedCount: number;
+  duplicateCount: number;
+  failedCount: number;
+}
+
 export interface PortfolioAccountCreateRequest {
   name: string;
   broker?: string;

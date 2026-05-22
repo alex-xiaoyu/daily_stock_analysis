@@ -6,6 +6,15 @@ import type {
   AnalyzeResponse,
   AnalyzeAsyncResponse,
   AnalysisReport,
+  DailyPicksAccepted,
+  DailyPicksLatest,
+  StockMemoryAccepted,
+  StockMemoryLatest,
+  StockMemoryDashboard,
+  TrackPoolResponse,
+  TrackPoolAddRequest,
+  TrackPoolAddResponse,
+  DailyPicksPicksResponse,
   MarketReviewAccepted,
   MarketReviewRequest,
   TaskStatus,
@@ -114,6 +123,111 @@ export const analysisApi = {
     }
 
     return toCamelCase<MarketReviewAccepted>(response.data);
+  },
+
+  /**
+   * Trigger daily stock picks scan in background mode.
+   */
+  triggerDailyPicks: async (): Promise<DailyPicksAccepted> => {
+    const response = await apiClient.post<Record<string, unknown>>(
+      '/api/v1/analysis/daily-picks',
+      {},
+      {
+        validateStatus: (status) => status === 202 || status === 409,
+      }
+    );
+
+    if (response.status === 409) {
+      const detail = response.data?.detail;
+      const message = detail && typeof detail === 'object' && 'message' in detail
+        ? String((detail as { message?: unknown }).message || '')
+        : String(response.data?.message || '');
+      throw new Error(message || '每日选股正在执行中，请稍后再试');
+    }
+
+    return toCamelCase<DailyPicksAccepted>(response.data);
+  },
+
+  /**
+   * Load the latest persisted daily picks markdown report.
+   */
+  getLatestDailyPicks: async (): Promise<DailyPicksLatest> => {
+    const response = await apiClient.get<Record<string, unknown>>(
+      '/api/v1/analysis/daily-picks/latest'
+    );
+    return toCamelCase<DailyPicksLatest>(response.data);
+  },
+
+  triggerStockMemory: async (): Promise<StockMemoryAccepted> => {
+    const response = await apiClient.post<Record<string, unknown>>(
+      '/api/v1/analysis/stock-memory',
+      {},
+      {
+        validateStatus: (status) => status === 202 || status === 409,
+      }
+    );
+
+    if (response.status === 409) {
+      const detail = response.data?.detail;
+      const message = detail && typeof detail === 'object' && 'message' in detail
+        ? String((detail as { message?: unknown }).message || '')
+        : String(response.data?.message || '');
+      throw new Error(message || '跟踪复盘正在执行中，请稍后再试');
+    }
+
+    return toCamelCase<StockMemoryAccepted>(response.data);
+  },
+
+  getLatestStockMemory: async (): Promise<StockMemoryLatest> => {
+    const response = await apiClient.get<Record<string, unknown>>(
+      '/api/v1/analysis/stock-memory/latest'
+    );
+    return toCamelCase<StockMemoryLatest>(response.data);
+  },
+
+  getStockMemoryDashboard: async (live = false): Promise<StockMemoryDashboard> => {
+    const response = await apiClient.get<Record<string, unknown>>(
+      '/api/v1/analysis/stock-memory/dashboard',
+      { params: { live } },
+    );
+    return toCamelCase<StockMemoryDashboard>(response.data);
+  },
+
+  getTrackPool: async (): Promise<TrackPoolResponse> => {
+    const response = await apiClient.get<Record<string, unknown>>(
+      '/api/v1/analysis/stock-memory/track-pool'
+    );
+    return toCamelCase<TrackPoolResponse>(response.data);
+  },
+
+  removeTrackPoolItem: async (code: string): Promise<TrackPoolAddResponse> => {
+    const response = await apiClient.delete<Record<string, unknown>>(
+      `/api/v1/analysis/stock-memory/track-pool/${encodeURIComponent(code)}`
+    );
+    return toCamelCase<TrackPoolAddResponse>(response.data);
+  },
+
+  addTrackPoolFromPick: async (body: TrackPoolAddRequest): Promise<TrackPoolAddResponse> => {
+    const response = await apiClient.post<Record<string, unknown>>(
+      '/api/v1/analysis/stock-memory/track-pool/from-pick',
+      {
+        code: body.code,
+        name: body.name ?? body.code,
+        entry_reason: body.entryReason,
+        source: body.source ?? 'daily_picks_manual',
+        target_price: body.targetPrice ?? null,
+        stop_loss_price: body.stopLossPrice ?? null,
+        expected_period: body.expectedPeriod ?? '短线3-8天',
+      }
+    );
+    return toCamelCase<TrackPoolAddResponse>(response.data);
+  },
+
+  getLatestDailyPicksPicks: async (): Promise<DailyPicksPicksResponse> => {
+    const response = await apiClient.get<Record<string, unknown>>(
+      '/api/v1/analysis/daily-picks/picks'
+    );
+    return toCamelCase<DailyPicksPicksResponse>(response.data);
   },
 
   /**

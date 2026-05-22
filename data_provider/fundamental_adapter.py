@@ -91,6 +91,58 @@ def _normalize_code(raw: Any) -> str:
     return s
 
 
+def _ashare_em_market_tag(stock_code: str) -> str:
+    """East Money fund-flow API market tag (sh/sz/bj)."""
+    code = _normalize_code(stock_code)
+    if code.startswith("6"):
+        return "sh"
+    if code.startswith(("4", "8", "9")):
+        return "bj"
+    return "sz"
+
+
+def _parse_individual_fund_flow_df(stock_df: pd.DataFrame) -> Dict[str, Optional[float]]:
+    """
+    Parse AkShare ``stock_individual_fund_flow`` time-series (newest row + rolling sums).
+    """
+    if stock_df is None or stock_df.empty:
+        return {}
+
+    flow_col = next(
+        (
+            c
+            for c in stock_df.columns
+            if "主力净流入" in str(c) and "净额" in str(c)
+        ),
+        None,
+    )
+    if flow_col is None:
+        flow_col = next(
+            (c for c in stock_df.columns if any(k in str(c) for k in ("主力净流入", "净流入", "净额"))),
+            None,
+        )
+    if flow_col is None:
+        return {}
+
+    work_df = stock_df.copy()
+    work_df[flow_col] = pd.to_numeric(work_df[flow_col], errors="coerce")
+    work_df = work_df.dropna(subset=[flow_col])
+    if work_df.empty:
+        return {}
+
+    latest = work_df.iloc[-1]
+    main_net = _safe_float(latest.get(flow_col))
+    tail3 = work_df[flow_col].tail(3)
+    tail5 = work_df[flow_col].tail(5)
+    tail10 = work_df[flow_col].tail(10)
+    return {
+        "main_net_inflow": main_net,
+        "inflow_3d": float(tail3.sum()) if len(tail3) >= 3 else (_safe_float(tail3.sum()) if len(tail3) > 1 else None),
+        "inflow_5d": float(tail5.sum()) if len(tail5) >= 5 else (_safe_float(tail5.sum()) if len(tail5) > 1 else None),
+        "inflow_10d": float(tail10.sum()) if len(tail10) >= 10 else (_safe_float(tail10.sum()) if len(tail10) > 1 else None),
+    }
+
+
 def _pick_by_keywords(row: pd.Series, keywords: List[str]) -> Optional[Any]:
     """
     Return first non-empty row value whose column name contains any keyword.
@@ -237,6 +289,134 @@ def _build_dividend_payload(
     }
 
 
+def _sorted_report_date_columns(df: pd.DataFrame) -> List[str]:
+    """Return YYYYMMDD column names sorted descending."""
+    date_cols: List[str] = []
+    for col in df.columns:
+        col_s = str(col).strip()
+        if re.fullmatch(r"\d{8}", col_s):
+            date_cols.append(col_s)
+    return sorted(date_cols, reverse=True)
+
+
+def _parse_financial_abstract(df: pd.DataFrame) -> Dict[str, Any]:
+    """
+    Parse AkShare ``stock_financial_abstract`` pivot table (指标 × 报告期).
+    """
+    if df is None or df.empty or "指标" not in df.columns:
+        return {}
+
+    date_cols = _sorted_report_date_columns(df)
+    if not date_cols:
+        return {}
+
+    latest_col = date_cols[0]
+    prev_col = date_cols[1] if len(date_cols) > 1 else None
+    report_date = _normalize_report_date(latest_col)
+
+    def _metric_yoy(keywords: List[str]) -> Tuple[Optional[float], Optional[float]]:
+        for _, row in df.iterrows():
+            indicator = _safe_str(row.get("指标"))
+            if not indicator or not any(k in indicator for k in keywords):
+                continue
+            latest_val = _safe_float(row.get(latest_col))
+            if latest_val is None:
+                return None, None
+            yoy = None
+            if prev_col is not None:
+                prev_val = _safe_float(row.get(prev_col))
+                if prev_val not in (None, 0):
+                    yoy = (latest_val - prev_val) / abs(prev_val) * 100.0
+            return latest_val, yoy
+        return None, None
+
+    def _metric_value(keywords: List[str]) -> Optional[float]:
+        for _, row in df.iterrows():
+            indicator = _safe_str(row.get("指标"))
+            if indicator and any(k in indicator for k in keywords):
+                return _safe_float(row.get(latest_col))
+        return None
+
+    revenue, revenue_yoy = _metric_yoy(["营业总收入", "营业收入", "营收"])
+    net_profit_parent, profit_yoy = _metric_yoy(["归母净利润", "净利润"])
+    operating_cash_flow, _ = _metric_yoy(
+        ["经营活动产生的现金流量净额", "经营现金流", "经营活动现金流"]
+    )
+    roe = _metric_value(["净资产收益率", "ROE"])
+    gross_margin = _metric_value(["毛利率", "销售毛利率"])
+
+    growth = {
+        "revenue_yoy": revenue_yoy,
+        "net_profit_yoy": profit_yoy,
+        "roe": roe,
+        "gross_margin": gross_margin,
+    }
+    financial_report = {
+        "report_date": report_date,
+        "revenue": revenue,
+        "net_profit_parent": net_profit_parent,
+        "operating_cash_flow": operating_cash_flow,
+        "roe": roe,
+    }
+    payload: Dict[str, Any] = {"growth": growth}
+    if any(v is not None for v in financial_report.values()):
+        payload["financial_report"] = financial_report
+    return payload
+
+
+def _parse_sina_financial_reports(stock_code: str) -> Dict[str, Any]:
+    """Fetch latest Sina financial report rows (profit / balance / cash)."""
+    try:
+        import akshare as ak
+    except Exception:
+        return {}
+
+    code = _normalize_code(stock_code)
+    report_types = (
+        ("利润表", "profit"),
+        ("资产负债表", "balance"),
+        ("现金流量表", "cash"),
+    )
+    merged: Dict[str, Any] = {}
+    for report_name, key in report_types:
+        try:
+            df = ak.stock_financial_report_sina(stock=code, symbol=report_name)
+        except Exception as exc:
+            logger.debug("[fundamental] sina %s failed: %s", report_name, exc)
+            continue
+        if df is None or df.empty:
+            continue
+        work_df = df.copy()
+        if "报告日" in work_df.columns:
+            work_df["_report_dt"] = pd.to_datetime(work_df["报告日"], errors="coerce")
+            work_df = work_df.dropna(subset=["_report_dt"]).sort_values("_report_dt")
+        row = work_df.iloc[-1] if not work_df.empty else df.iloc[-1]
+        merged[f"sina_{key}_report_date"] = _normalize_report_date(
+            row.get("报告日") if "报告日" in df.columns else None
+        )
+        if report_name == "利润表":
+            merged["revenue"] = _safe_float(row.get("营业总收入") or row.get("营业收入"))
+            merged["net_profit_parent"] = _safe_float(row.get("净利润") or row.get("归母净利润"))
+        if report_name == "现金流量表":
+            merged["operating_cash_flow"] = _safe_float(
+                row.get("经营活动产生的现金流量净额")
+                or row.get("经营活动现金流量净额")
+            )
+    return merged
+
+
+def _recent_earnings_report_dates(max_items: int = 6) -> List[str]:
+    """Build recent quarter-end dates for earnings APIs (newest first)."""
+    now = datetime.now()
+    anchors: List[datetime] = []
+    for year_offset in (0, 1):
+        year = now.year - year_offset
+        for month, day in ((12, 31), (9, 30), (6, 30), (3, 31)):
+            anchors.append(datetime(year, month, day))
+    dates = sorted({dt.strftime("%Y%m%d") for dt in anchors if dt <= now}, reverse=True)
+    return dates[:max(1, max_items)]
+
+
 def _extract_latest_row(df: pd.DataFrame, stock_code: str) -> Optional[pd.Series]:
     """
     Select the most relevant row for the given stock.
@@ -302,14 +482,20 @@ class AkshareFundamentalAdapter:
             "errors": [],
         }
 
-        # Financial indicators
+        # Financial indicators (abstract pivot + Sina reports)
         fin_df, fin_source, fin_errors = self._call_df_candidates([
             ("stock_financial_abstract", {"symbol": stock_code}),
             ("stock_financial_analysis_indicator", {"symbol": stock_code}),
-            ("stock_financial_analysis_indicator", {}),
         ])
         result["errors"].extend(fin_errors)
-        if fin_df is not None:
+        if fin_source == "stock_financial_abstract" and fin_df is not None:
+            abstract_payload = _parse_financial_abstract(fin_df)
+            if abstract_payload.get("growth"):
+                result["growth"].update(abstract_payload["growth"])
+            if abstract_payload.get("financial_report"):
+                result["earnings"]["financial_report"] = abstract_payload["financial_report"]
+            result["source_chain"].append(f"growth:{fin_source}")
+        elif fin_df is not None:
             row = _extract_latest_row(fin_df, stock_code)
             if row is not None:
                 revenue_yoy = _safe_float(_pick_by_keywords(row, ["营业收入同比", "营收同比", "收入同比", "同比增长"]))
@@ -339,13 +525,24 @@ class AkshareFundamentalAdapter:
                     result["earnings"]["financial_report"] = financial_report_payload
                 result["source_chain"].append(f"growth:{fin_source}")
 
-        # Earnings forecast
-        forecast_df, forecast_source, forecast_errors = self._call_df_candidates([
-            ("stock_yjyg_em", {"symbol": stock_code}),
-            ("stock_yjyg_em", {}),
-            ("stock_yjbb_em", {"symbol": stock_code}),
-            ("stock_yjbb_em", {}),
-        ])
+        sina_payload = _parse_sina_financial_reports(stock_code)
+        if sina_payload:
+            fr = dict(result["earnings"].get("financial_report") or {})
+            for key in ("report_date", "revenue", "net_profit_parent", "operating_cash_flow", "roe"):
+                if fr.get(key) is None and sina_payload.get(key) is not None:
+                    fr[key] = sina_payload[key]
+            if not fr.get("report_date") and sina_payload.get("sina_profit_report_date"):
+                fr["report_date"] = sina_payload["sina_profit_report_date"]
+            if any(v is not None for v in fr.values()):
+                result["earnings"]["financial_report"] = fr
+                result["source_chain"].append("financial_report:stock_financial_report_sina")
+
+        # Earnings forecast (EM APIs require report period date, not stock code)
+        forecast_candidates: List[Tuple[str, Dict[str, Any]]] = []
+        for report_date in _recent_earnings_report_dates():
+            forecast_candidates.append(("stock_yjyg_em", {"date": report_date}))
+            forecast_candidates.append(("stock_yjbb_em", {"date": report_date}))
+        forecast_df, forecast_source, forecast_errors = self._call_df_candidates(forecast_candidates)
         result["errors"].extend(forecast_errors)
         if forecast_df is not None:
             row = _extract_latest_row(forecast_df, stock_code)
@@ -425,25 +622,28 @@ class AkshareFundamentalAdapter:
             "errors": [],
         }
 
+        em_market = _ashare_em_market_tag(stock_code)
         stock_df, stock_source, stock_errors = self._call_df_candidates([
-            ("stock_individual_fund_flow", {"stock": stock_code}),
-            ("stock_individual_fund_flow", {"symbol": stock_code}),
-            ("stock_individual_fund_flow", {}),
+            ("stock_individual_fund_flow", {"stock": stock_code, "market": em_market}),
+            ("stock_individual_fund_flow", {"symbol": stock_code, "market": em_market}),
             ("stock_main_fund_flow", {"symbol": stock_code}),
             ("stock_main_fund_flow", {}),
         ])
         result["errors"].extend(stock_errors)
         if stock_df is not None:
-            row = _extract_latest_row(stock_df, stock_code)
-            if row is not None:
-                net_inflow = _safe_float(_pick_by_keywords(row, ["主力净流入", "净流入", "净额"]))
-                inflow_5d = _safe_float(_pick_by_keywords(row, ["5日", "五日"]))
-                inflow_10d = _safe_float(_pick_by_keywords(row, ["10日", "十日"]))
-                result["stock_flow"] = {
-                    "main_net_inflow": net_inflow,
-                    "inflow_5d": inflow_5d,
-                    "inflow_10d": inflow_10d,
-                }
+            flow_payload = _parse_individual_fund_flow_df(stock_df)
+            if not flow_payload and stock_source == "stock_individual_fund_flow":
+                row = _extract_latest_row(stock_df, stock_code)
+                if row is not None:
+                    flow_payload = {
+                        "main_net_inflow": _safe_float(
+                            _pick_by_keywords(row, ["主力净流入", "净流入", "净额"])
+                        ),
+                        "inflow_5d": _safe_float(_pick_by_keywords(row, ["5日", "五日"])),
+                        "inflow_10d": _safe_float(_pick_by_keywords(row, ["10日", "十日"])),
+                    }
+            if flow_payload.get("main_net_inflow") is not None:
+                result["stock_flow"] = flow_payload
                 result["source_chain"].append(f"capital_stock:{stock_source}")
 
         sector_df, sector_source, sector_errors = self._call_df_candidates([

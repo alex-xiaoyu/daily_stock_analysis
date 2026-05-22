@@ -7,7 +7,7 @@ import logging
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 
 from api.v1.schemas.common import ErrorResponse
 from api.v1.schemas.portfolio import (
@@ -22,6 +22,7 @@ from api.v1.schemas.portfolio import (
     PortfolioDeleteResponse,
     PortfolioEventCreatedResponse,
     PortfolioFxRefreshResponse,
+    PortfolioHoldingsSyncResponse,
     PortfolioImportBrokerListResponse,
     PortfolioImportCommitResponse,
     PortfolioImportParseResponse,
@@ -31,6 +32,9 @@ from api.v1.schemas.portfolio import (
     PortfolioTradeListResponse,
     PortfolioTradeCreateRequest,
 )
+from api.deps import get_config_dep
+from src.config import Config
+from src.services.portfolio_holdings_sync import sync_holdings_snapshot_to_portfolio
 from src.services.portfolio_import_service import PortfolioImportService
 from src.services.portfolio_risk_service import PortfolioRiskService
 from src.services.portfolio_service import (
@@ -524,6 +528,43 @@ def commit_csv_import(
         raise _bad_request(exc)
     except Exception as exc:
         raise _internal_error("Commit CSV import failed", exc)
+
+
+@router.post(
+    "/sync-holdings",
+    response_model=PortfolioHoldingsSyncResponse,
+    responses={400: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="从 holdings_snapshot.json 同步持仓到 Portfolio",
+    description="自动创建国信等账户、录入买入成交与初始资金，并刷新快照。可重复调用（去重）。",
+)
+def sync_holdings_to_portfolio(
+    account_id: Optional[int] = Query(None, description="指定账户 ID，默认按配置名查找或创建"),
+    config: Config = Depends(get_config_dep),
+) -> PortfolioHoldingsSyncResponse:
+    try:
+        result = sync_holdings_snapshot_to_portfolio(
+            account_id=account_id,
+            config=config,
+        )
+        trade = result.get("trade_result") or {}
+        return PortfolioHoldingsSyncResponse(
+            ok=bool(result.get("ok")),
+            message=str(result.get("message") or ""),
+            account_id=result.get("account_id"),
+            account_name=result.get("account_name"),
+            trade_date=result.get("trade_date"),
+            position_count=int(result.get("position_count") or 0),
+            total_cost=result.get("total_cost"),
+            cash_deposit_added=bool(result.get("cash_deposit_added")),
+            snapshot_refreshed=bool(result.get("snapshot_refreshed")),
+            inserted_count=int(trade.get("inserted_count") or 0),
+            duplicate_count=int(trade.get("duplicate_count") or 0),
+            failed_count=int(trade.get("failed_count") or 0),
+        )
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Sync holdings to portfolio failed", exc)
 
 
 @router.post(

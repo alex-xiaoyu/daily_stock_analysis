@@ -15,6 +15,7 @@ import type {
   PortfolioImportBrokerListResponse,
   PortfolioImportCommitResponse,
   PortfolioImportParseResponse,
+  PortfolioHoldingsSyncResponse,
   PortfolioRiskResponse,
   PortfolioSnapshotResponse,
   PortfolioTradeCreateRequest,
@@ -245,6 +246,19 @@ export const portfolioApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
     return toCamelCase<PortfolioImportParseResponse>(response.data);
+  },
+
+  async syncHoldingsFromSnapshot(accountId?: number): Promise<PortfolioHoldingsSyncResponse> {
+    const params: Record<string, number> = {};
+    if (accountId != null) {
+      params.account_id = accountId;
+    }
+    const response = await apiClient.post<Record<string, unknown>>(
+      '/api/v1/portfolio/sync-holdings',
+      null,
+      { params },
+    );
+    return toCamelCase<PortfolioHoldingsSyncResponse>(response.data);
   },
 
   async commitCsvImport(

@@ -187,3 +187,30 @@ def extract_board_detail_fields(
         "belong_boards": _normalize_belong_boards(fundamental_ctx.get("belong_boards")),
         "sector_rankings": _normalize_sector_rankings(sector_rankings),
     }
+
+
+def extract_next_day_action(raw_result: Any) -> Optional[str]:
+    """
+    Read position_advice.next_day_action from persisted LLM dashboard payload.
+    """
+    if not isinstance(raw_result, dict):
+        return None
+
+    candidates = [raw_result]
+    dashboard = raw_result.get("dashboard")
+    if isinstance(dashboard, dict):
+        candidates.append(dashboard)
+
+    for payload in candidates:
+        core = payload.get("core_conclusion")
+        if not isinstance(core, dict):
+            continue
+        pos_advice = core.get("position_advice")
+        if not isinstance(pos_advice, dict):
+            continue
+        action = pos_advice.get("next_day_action")
+        if isinstance(action, str):
+            text = action.strip()
+            if text:
+                return text
+    return None

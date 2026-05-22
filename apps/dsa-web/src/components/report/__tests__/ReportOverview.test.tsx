@@ -66,6 +66,43 @@ describe('ReportOverview', () => {
     expect(screen.queryByText('领跌')).not.toBeInTheDocument();
   });
 
+  it('renders next-day action when provided in summary', () => {
+    render(
+      <ReportOverview
+        meta={baseMeta}
+        summary={{
+          ...baseSummary,
+          nextDayAction: '持有观望，跌破 MA10 减仓',
+        }}
+        details={{}}
+      />,
+    );
+
+    expect(screen.getByText('次日操作')).toBeInTheDocument();
+    expect(screen.getByText('持有观望，跌破 MA10 减仓')).toBeInTheDocument();
+  });
+
+  it('falls back to raw_result when summary.nextDayAction is missing', () => {
+    render(
+      <ReportOverview
+        meta={baseMeta}
+        summary={baseSummary}
+        details={{
+          rawResult: {
+            dashboard: {
+              core_conclusion: {
+                position_advice: {
+                  next_day_action: '明天主操作：减仓30%\n具体执行价位：止损价 10 元',
+                },
+              },
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText(/明天主操作：减仓30%/)).toBeInTheDocument();
+  });
+
   it('hides related boards section when no boards are available', () => {
     render(<ReportOverview meta={baseMeta} summary={baseSummary} details={{ belongBoards: [] }} />);
 

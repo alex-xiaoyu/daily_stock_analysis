@@ -785,6 +785,60 @@ class Config:
     # 大盘复盘市场区域：cn(A股)、hk(港股)、us(美股)、both(三市场)，us 适合仅关注美股的用户
     market_review_region: str = "cn"
     market_review_color_scheme: str = "green_up"
+    # === 每日选股（量化候选，可选；默认关闭）===
+    daily_picks_enabled: bool = False
+    daily_picks_top_n: int = 8
+    daily_picks_universe_size: int = 400
+    daily_picks_universe_mode: str = "liquidity"  # liquidity | watchlist | hybrid(同 liquidity)
+    daily_picks_min_score: int = 58
+    daily_picks_max_bias: float = 5.0
+    daily_picks_min_bias: float = -4.0
+    daily_picks_min_volume_ratio: float = 0.8
+    daily_picks_max_today_gain: float = 9.5
+    daily_picks_max_today_gain_kc_cy: float = 19.0
+    daily_picks_min_turnover_pct: float = 0.3
+    daily_picks_min_amount_yi: float = 0.5
+    daily_picks_workers: int = 2
+    daily_picks_llm_review: bool = False
+    # 胜率优先：大盘 / 板块 / 主力资金流（默认关闭，与旧行为兼容）
+    daily_picks_require_market_uptrend: bool = False
+    daily_picks_require_sector_strength: bool = False
+    daily_picks_require_fund_flow: bool = False
+    daily_picks_fail_open: bool = False
+    daily_picks_require_full_spot: bool = True
+    daily_picks_min_spot_rows: int = 1500
+    daily_picks_market_index_code: str = "sh000001"
+    daily_picks_market_weak_decline_pct: float = 1.5
+    daily_picks_market_range_low_pct: float = -2.0
+    daily_picks_market_range_high_pct: float = 3.0
+    daily_picks_sector_top_pct: float = 0.35
+    daily_picks_min_inflow_5d: float = 0.0
+    daily_picks_mode: str = "balanced"  # winrate | balanced | opportunity | conservative | custom
+    daily_picks_fund_flow_days: int = 5
+    daily_picks_max_turnover_pct: float = 25.0
+    daily_picks_use_atr_bias: bool = False
+    daily_picks_require_volume_trend: bool = False
+    daily_picks_sort_weight_tech: float = 0.5
+    daily_picks_sort_weight_flow: float = 0.3
+    daily_picks_sort_weight_bias: float = 0.2
+    daily_picks_blacklist: str = ""
+    daily_picks_whitelist: str = ""
+    # 扫描板块：main=沪深主板，cyb=创业板，star=科创板；逗号分隔，空=不限制
+    daily_picks_market_boards: str = ""
+    # 收盘后报告面向下一交易日，并拉取美股/港股/亚洲外围指数
+    daily_picks_use_global_context: bool = True
+    daily_picks_include_global: bool = True
+    daily_picks_dual_table: bool = True
+    daily_picks_momentum_top_n: int = 8
+    daily_picks_conservative_mode: str = "balanced"
+    # 跟踪池 / Stock Memory：每日复盘 + 个股档案（见 docs/stock-memory.md）
+    stock_memory_enabled: bool = False
+    stock_memory_use_llm: bool = True
+    stock_memory_auto_add_from_picks: bool = True
+    stock_memory_winrate_add_n: int = 0
+    stock_memory_momentum_add_n: int = 2
+    stock_memory_merge_pool_into_stock_list: bool = True
+    stock_memory_review_band_pct: float = 1.5
     # 交易日检查：默认启用，非交易日跳过执行；设为 false 或 --force-run 可强制执行（Issue #373）
     trading_day_check_enabled: bool = True
 
@@ -830,6 +884,9 @@ class Config:
     portfolio_risk_stop_loss_near_ratio: float = 0.8
     portfolio_risk_lookback_days: int = 180
     portfolio_fx_update_enabled: bool = True
+    portfolio_holdings_auto_sync: bool = True
+    portfolio_holdings_account_name: str = "国信证券"
+    portfolio_holdings_broker: str = "guosen"
 
     # Discord 机器人状态
     discord_bot_status: str = "A股智能分析 | /help"
@@ -1548,6 +1605,200 @@ class Config:
             market_review_color_scheme=cls._parse_market_review_color_scheme(
                 os.getenv('MARKET_REVIEW_COLOR_SCHEME', 'green_up')
             ),
+            daily_picks_enabled=os.getenv('DAILY_PICKS_ENABLED', 'false').lower() == 'true',
+            daily_picks_top_n=parse_env_int(
+                os.getenv('DAILY_PICKS_TOP_N'), 8, field_name='DAILY_PICKS_TOP_N', minimum=1, maximum=30
+            ),
+            daily_picks_universe_size=parse_env_int(
+                os.getenv('DAILY_PICKS_UNIVERSE_SIZE'),
+                400,
+                field_name='DAILY_PICKS_UNIVERSE_SIZE',
+                minimum=50,
+                maximum=5000,
+            ),
+            daily_picks_universe_mode=(
+                os.getenv('DAILY_PICKS_UNIVERSE_MODE', 'liquidity').strip().lower() or 'liquidity'
+            ),
+            daily_picks_min_score=parse_env_int(
+                os.getenv('DAILY_PICKS_MIN_SCORE'),
+                58,
+                field_name='DAILY_PICKS_MIN_SCORE',
+                minimum=0,
+                maximum=100,
+            ),
+            daily_picks_max_bias=parse_env_float(
+                os.getenv('DAILY_PICKS_MAX_BIAS'), 5.0, field_name='DAILY_PICKS_MAX_BIAS', minimum=0.0
+            ),
+            daily_picks_min_bias=parse_env_float(
+                os.getenv('DAILY_PICKS_MIN_BIAS'), -4.0, field_name='DAILY_PICKS_MIN_BIAS'
+            ),
+            daily_picks_min_volume_ratio=parse_env_float(
+                os.getenv('DAILY_PICKS_MIN_VOLUME_RATIO'),
+                0.8,
+                field_name='DAILY_PICKS_MIN_VOLUME_RATIO',
+                minimum=0.0,
+            ),
+            daily_picks_max_today_gain=parse_env_float(
+                os.getenv('DAILY_PICKS_MAX_TODAY_GAIN'),
+                9.5,
+                field_name='DAILY_PICKS_MAX_TODAY_GAIN',
+                minimum=0.0,
+            ),
+            daily_picks_max_today_gain_kc_cy=parse_env_float(
+                os.getenv('DAILY_PICKS_MAX_TODAY_GAIN_KC_CY'),
+                19.0,
+                field_name='DAILY_PICKS_MAX_TODAY_GAIN_KC_CY',
+                minimum=0.0,
+            ),
+            daily_picks_min_turnover_pct=parse_env_float(
+                os.getenv('DAILY_PICKS_MIN_TURNOVER_PCT'),
+                0.3,
+                field_name='DAILY_PICKS_MIN_TURNOVER_PCT',
+                minimum=0.0,
+            ),
+            daily_picks_min_amount_yi=parse_env_float(
+                os.getenv('DAILY_PICKS_MIN_AMOUNT_YI'),
+                0.5,
+                field_name='DAILY_PICKS_MIN_AMOUNT_YI',
+                minimum=0.0,
+            ),
+            daily_picks_workers=parse_env_int(
+                os.getenv('DAILY_PICKS_WORKERS'), 2, field_name='DAILY_PICKS_WORKERS', minimum=1, maximum=8
+            ),
+            daily_picks_llm_review=os.getenv('DAILY_PICKS_LLM_REVIEW', 'false').lower() == 'true',
+            daily_picks_require_market_uptrend=os.getenv(
+                'DAILY_PICKS_REQUIRE_MARKET_UPTREND', 'false'
+            ).lower() == 'true',
+            daily_picks_require_sector_strength=os.getenv(
+                'DAILY_PICKS_REQUIRE_SECTOR_STRENGTH', 'false'
+            ).lower() == 'true',
+            daily_picks_require_fund_flow=os.getenv(
+                'DAILY_PICKS_REQUIRE_FUND_FLOW', 'false'
+            ).lower() == 'true',
+            daily_picks_fail_open=os.getenv('DAILY_PICKS_FAIL_OPEN', 'false').lower() == 'true',
+            daily_picks_require_full_spot=os.getenv(
+                'DAILY_PICKS_REQUIRE_FULL_SPOT', 'true'
+            ).lower() != 'false',
+            daily_picks_min_spot_rows=parse_env_int(
+                os.getenv('DAILY_PICKS_MIN_SPOT_ROWS'),
+                1500,
+                field_name='DAILY_PICKS_MIN_SPOT_ROWS',
+                minimum=100,
+            ),
+            daily_picks_market_index_code=os.getenv(
+                'DAILY_PICKS_MARKET_INDEX_CODE', 'sh000001'
+            ).strip() or 'sh000001',
+            daily_picks_market_weak_decline_pct=parse_env_float(
+                os.getenv('DAILY_PICKS_MARKET_WEAK_DECLINE_PCT'),
+                1.5,
+                field_name='DAILY_PICKS_MARKET_WEAK_DECLINE_PCT',
+                minimum=0.0,
+            ),
+            daily_picks_market_range_low_pct=parse_env_float(
+                os.getenv('DAILY_PICKS_MARKET_RANGE_LOW_PCT'),
+                -2.0,
+                field_name='DAILY_PICKS_MARKET_RANGE_LOW_PCT',
+            ),
+            daily_picks_market_range_high_pct=parse_env_float(
+                os.getenv('DAILY_PICKS_MARKET_RANGE_HIGH_PCT'),
+                3.0,
+                field_name='DAILY_PICKS_MARKET_RANGE_HIGH_PCT',
+            ),
+            daily_picks_sector_top_pct=parse_env_float(
+                os.getenv('DAILY_PICKS_SECTOR_TOP_PCT'),
+                0.35,
+                field_name='DAILY_PICKS_SECTOR_TOP_PCT',
+                minimum=0.05,
+                maximum=1.0,
+            ),
+            daily_picks_min_inflow_5d=parse_env_float(
+                os.getenv('DAILY_PICKS_MIN_INFLOW_5D'),
+                0.0,
+                field_name='DAILY_PICKS_MIN_INFLOW_5D',
+            ),
+            daily_picks_mode=(
+                os.getenv('DAILY_PICKS_MODE', 'balanced').strip().lower() or 'balanced'
+            ),
+            daily_picks_fund_flow_days=parse_env_int(
+                os.getenv('DAILY_PICKS_FUND_FLOW_DAYS'),
+                5,
+                field_name='DAILY_PICKS_FUND_FLOW_DAYS',
+                minimum=3,
+                maximum=10,
+            ),
+            daily_picks_max_turnover_pct=parse_env_float(
+                os.getenv('DAILY_PICKS_MAX_TURNOVER_PCT'),
+                25.0,
+                field_name='DAILY_PICKS_MAX_TURNOVER_PCT',
+                minimum=0.0,
+            ),
+            daily_picks_use_atr_bias=os.getenv('DAILY_PICKS_USE_ATR_BIAS', 'false').lower() == 'true',
+            daily_picks_require_volume_trend=os.getenv(
+                'DAILY_PICKS_REQUIRE_VOLUME_TREND', 'false'
+            ).lower() == 'true',
+            daily_picks_sort_weight_tech=parse_env_float(
+                os.getenv('DAILY_PICKS_SORT_WEIGHT_TECH'),
+                0.5,
+                field_name='DAILY_PICKS_SORT_WEIGHT_TECH',
+                minimum=0.0,
+            ),
+            daily_picks_sort_weight_flow=parse_env_float(
+                os.getenv('DAILY_PICKS_SORT_WEIGHT_FLOW'),
+                0.3,
+                field_name='DAILY_PICKS_SORT_WEIGHT_FLOW',
+                minimum=0.0,
+            ),
+            daily_picks_sort_weight_bias=parse_env_float(
+                os.getenv('DAILY_PICKS_SORT_WEIGHT_BIAS'),
+                0.2,
+                field_name='DAILY_PICKS_SORT_WEIGHT_BIAS',
+                minimum=0.0,
+            ),
+            daily_picks_blacklist=os.getenv('DAILY_PICKS_BLACKLIST', '').strip(),
+            daily_picks_whitelist=os.getenv('DAILY_PICKS_WHITELIST', '').strip(),
+            daily_picks_market_boards=os.getenv('DAILY_PICKS_MARKET_BOARDS', '').strip(),
+            daily_picks_use_global_context=os.getenv(
+                'DAILY_PICKS_USE_GLOBAL_CONTEXT', 'true'
+            ).lower() != 'false',
+            daily_picks_include_global=os.getenv(
+                'DAILY_PICKS_INCLUDE_GLOBAL',
+                os.getenv('DAILY_PICKS_USE_GLOBAL_CONTEXT', 'true'),
+            ).lower() != 'false',
+            daily_picks_dual_table=os.getenv('DAILY_PICKS_DUAL_TABLE', 'true').lower() != 'false',
+            daily_picks_momentum_top_n=parse_env_int(
+                os.getenv('DAILY_PICKS_MOMENTUM_TOP_N'), 8, field_name='DAILY_PICKS_MOMENTUM_TOP_N', minimum=1, maximum=30
+            ),
+            daily_picks_conservative_mode=os.getenv(
+                'DAILY_PICKS_CONSERVATIVE_MODE', 'balanced'
+            ).strip().lower(),
+            stock_memory_enabled=os.getenv('STOCK_MEMORY_ENABLED', 'false').lower() == 'true',
+            stock_memory_use_llm=os.getenv('STOCK_MEMORY_USE_LLM', 'true').lower() != 'false',
+            stock_memory_auto_add_from_picks=os.getenv(
+                'STOCK_MEMORY_AUTO_ADD_FROM_PICKS', 'true'
+            ).lower() != 'false',
+            stock_memory_winrate_add_n=parse_env_int(
+                os.getenv('STOCK_MEMORY_WINRATE_ADD_N'),
+                0,
+                field_name='STOCK_MEMORY_WINRATE_ADD_N',
+                minimum=0,
+                maximum=30,
+            ),
+            stock_memory_momentum_add_n=parse_env_int(
+                os.getenv('STOCK_MEMORY_MOMENTUM_ADD_N'),
+                2,
+                field_name='STOCK_MEMORY_MOMENTUM_ADD_N',
+                minimum=0,
+                maximum=30,
+            ),
+            stock_memory_merge_pool_into_stock_list=os.getenv(
+                'STOCK_MEMORY_MERGE_POOL_INTO_STOCK_LIST', 'true'
+            ).lower() != 'false',
+            stock_memory_review_band_pct=parse_env_float(
+                os.getenv('STOCK_MEMORY_REVIEW_BAND_PCT'),
+                1.5,
+                field_name='STOCK_MEMORY_REVIEW_BAND_PCT',
+                minimum=0.1,
+            ),
             trading_day_check_enabled=os.getenv('TRADING_DAY_CHECK_ENABLED', 'true').lower() != 'false',
             webui_enabled=os.getenv('WEBUI_ENABLED', 'false').lower() == 'true',
             webui_host=os.getenv('WEBUI_HOST', '127.0.0.1'),
@@ -1647,7 +1898,10 @@ class Config:
                 field_name='PORTFOLIO_RISK_LOOKBACK_DAYS',
                 minimum=1,
             ),
-            portfolio_fx_update_enabled=os.getenv('PORTFOLIO_FX_UPDATE_ENABLED', 'true').lower() == 'true'
+            portfolio_fx_update_enabled=os.getenv('PORTFOLIO_FX_UPDATE_ENABLED', 'true').lower() == 'true',
+            portfolio_holdings_auto_sync=os.getenv('PORTFOLIO_HOLDINGS_AUTO_SYNC', 'true').lower() != 'false',
+            portfolio_holdings_account_name=os.getenv('PORTFOLIO_HOLDINGS_ACCOUNT_NAME', '国信证券').strip(),
+            portfolio_holdings_broker=os.getenv('PORTFOLIO_HOLDINGS_BROKER', 'guosen').strip(),
         )
     
     @classmethod

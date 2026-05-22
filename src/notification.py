@@ -1070,8 +1070,13 @@ class NotificationService(
                         "|---------|---------|",
                         f"| 🆕 **{labels['no_position_label']}** | {pos_advice.get('no_position', localize_operation_advice(result.operation_advice, report_language))} |",
                         f"| 💼 **{labels['has_position_label']}** | {pos_advice.get('has_position', labels['continue_holding'])} |",
-                        "",
                     ])
+                    next_day = pos_advice.get("next_day_action")
+                    if next_day:
+                        report_lines.extend([
+                            f"| 📅 **次日操作** | {next_day} |",
+                        ])
+                    report_lines.append("")
 
                 self._append_market_snapshot(report_lines, result)
                 
@@ -1630,8 +1635,11 @@ class NotificationService(
                 "",
                 f"- 🆕 **{labels['no_position_label']}**: {pos_advice.get('no_position', localize_operation_advice(result.operation_advice, report_language))}",
                 f"- 💼 **{labels['has_position_label']}**: {pos_advice.get('has_position', labels['continue_holding'])}",
-                "",
             ])
+            next_day = pos_advice.get("next_day_action")
+            if next_day:
+                lines.append(f"- 📅 **次日操作**: {next_day}")
+            lines.append("")
         
         lines.append("---")
         if self._should_show_llm_model():
@@ -1691,6 +1699,14 @@ class NotificationService(
                 "|-------|------|--------|----------|",
                 f"| {snapshot.get('price', 'N/A')} | {snapshot.get('volume_ratio', 'N/A')} | "
                 f"{snapshot.get('turnover_rate', 'N/A')} | {display_source} |",
+            ])
+
+        if snapshot.get("intraday_pattern"):
+            lines.extend([
+                "",
+                f"| {labels['intraday_pattern_label']} | {labels['drawdown_from_high_label']} |",
+                "|------|------|",
+                f"| {snapshot.get('intraday_pattern', 'N/A')} | {snapshot.get('drawdown_from_high_pct', 'N/A')} |",
             ])
 
         lines.append("")

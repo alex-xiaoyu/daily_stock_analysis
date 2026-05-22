@@ -690,8 +690,13 @@ class HistoryService:
                 "|---------|---------|",
                 f"| 🆕 **{labels['no_position_label']}** | {pos_advice.get('no_position', localize_operation_advice(result.operation_advice, report_language))} |",
                 f"| 💼 **{labels['has_position_label']}** | {pos_advice.get('has_position', labels['continue_holding'])} |",
-                "",
             ])
+            next_day = pos_advice.get("next_day_action")
+            if next_day:
+                report_lines.extend([
+                    f"| 📅 **{labels['next_day_action_label']}** | {next_day} |",
+                ])
+            report_lines.append("")
 
         # ========== 行情快照 ==========
         self._append_market_snapshot_to_report(report_lines, result, labels)

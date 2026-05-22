@@ -12,7 +12,8 @@ const baseProps = {
   onLoadMore: vi.fn(),
   onToggleItemSelection: vi.fn(),
   onToggleSelectAll: vi.fn(),
-  onDeleteSelected: vi.fn(),
+  onDeleteAllVisible: vi.fn(),
+  onAddAllVisibleToTrackPool: vi.fn(),
 };
 
 const items: HistoryItem[] = [
@@ -83,15 +84,36 @@ describe('HistoryList', () => {
       />,
     );
 
-    fireEvent.click(screen.getByText('全选当前'));
+    fireEvent.click(screen.getByText('全部'));
 
     expect(onToggleSelectAll).toHaveBeenCalledTimes(1);
   });
 
-  it('disables delete when nothing is selected', () => {
-    render(<HistoryList {...baseProps} items={items} />);
+  it('forwards delete-all and add-all actions', () => {
+    const onDeleteAllVisible = vi.fn();
+    const onAddAllVisibleToTrackPool = vi.fn();
 
-    expect(screen.getByRole('button', { name: '删除' })).toBeDisabled();
+    render(
+      <HistoryList
+        {...baseProps}
+        items={items}
+        addAllToTrackPoolCount={1}
+        onDeleteAllVisible={onDeleteAllVisible}
+        onAddAllVisibleToTrackPool={onAddAllVisibleToTrackPool}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '删除全部' }));
+    expect(onDeleteAllVisible).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /加入跟踪池/ }));
+    expect(onAddAllVisibleToTrackPool).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables add-all when no candidates', () => {
+    render(<HistoryList {...baseProps} items={items} addAllToTrackPoolCount={0} />);
+
+    expect(screen.getByRole('button', { name: /加入跟踪池/ })).toBeDisabled();
   });
 
   it('truncates long stock names with trailing dot', () => {

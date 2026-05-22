@@ -40,6 +40,13 @@ class _FakeCalendar:
             raise ValueError("no previous session")
         return pd.Timestamp(self._sessions[index - 1])
 
+    def next_session(self, session: pd.Timestamp) -> pd.Timestamp:
+        session_date = session.date()
+        index = self._sessions.index(session_date)
+        if index >= len(self._sessions) - 1:
+            raise ValueError("no next session")
+        return pd.Timestamp(self._sessions[index + 1])
+
     def session_close(self, session: pd.Timestamp) -> pd.Timestamp:
         local_close = datetime.combine(
             session.date(),
@@ -166,6 +173,30 @@ class EffectiveTradingDateTestCase(unittest.TestCase):
             result = trading_calendar.get_effective_trading_date("hk", current_time=current_time)
 
         self.assertEqual(result, date(2026, 3, 28))
+
+
+class NextTradingDateTestCase(unittest.TestCase):
+    def test_after_cn_close_returns_next_session(self):
+        fake_calendar = _FakeCalendar(
+            sessions=[date(2026, 5, 20), date(2026, 5, 21), date(2026, 5, 22)],
+            close_hour=15,
+            tz_name="Asia/Shanghai",
+        )
+        current_time = datetime(2026, 5, 21, 19, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+        with patch.object(trading_calendar, "_XCALS_AVAILABLE", True), patch.object(
+            trading_calendar,
+            "xcals",
+            SimpleNamespace(get_calendar=lambda _ex: fake_calendar),
+            create=True,
+        ):
+            effective = trading_calendar.get_effective_trading_date(
+                "cn", current_time=current_time
+            )
+            nxt = trading_calendar.get_next_trading_date("cn", current_time=current_time)
+
+        self.assertEqual(effective, date(2026, 5, 21))
+        self.assertEqual(nxt, date(2026, 5, 22))
 
 
 class ComputeEffectiveRegionTestCase(unittest.TestCase):

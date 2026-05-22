@@ -84,6 +84,31 @@ class ExtractItem(BaseModel):
     confidence: str = Field("medium", description="置信度：high/medium/low")
 
 
+class HoldingExtractItem(BaseModel):
+    """持仓截图识别单条"""
+
+    code: str = Field(..., description="股票代码")
+    name: Optional[str] = Field(None, description="股票名称")
+    cost_price: Optional[float] = Field(None, description="成本价")
+    current_price: Optional[float] = Field(None, description="现价")
+    daily_pnl_pct: Optional[float] = Field(None, description="当日盈亏%")
+    daily_pnl_amount: Optional[float] = Field(None, description="当日盈亏金额")
+    quantity: Optional[int] = Field(None, description="持仓股数")
+    market_value: Optional[float] = Field(None, description="市值")
+    unrealized_pnl_pct: Optional[float] = Field(None, description="相对成本的浮盈浮亏%")
+    confidence: str = Field("medium", description="识别置信度")
+
+
+class ExtractHoldingsFromImageResponse(BaseModel):
+    """持仓截图提取响应"""
+
+    captured_at: str = Field(..., description="快照时间 ISO")
+    codes: List[str] = Field(default_factory=list, description="股票代码列表")
+    items: List[HoldingExtractItem] = Field(default_factory=list, description="持仓明细")
+    snapshot_path: str = Field(..., description="本地快照保存路径")
+    raw_text: Optional[str] = Field(None, description="原始 LLM 响应（调试用）")
+
+
 class ExtractFromImageResponse(BaseModel):
     """图片股票代码提取响应"""
 

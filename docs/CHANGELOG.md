@@ -9,8 +9,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 首页历史列表支持「全部」勾选后一键「删除全部」「加入跟踪池」（按已加载记录去重入池、自动生成入池理由）
+- [新功能] 跟踪复盘 Web 可视化：`GET stock-memory/dashboard` 展示机器判定、判断依据与缺失数据；复盘页分区「可视化 / 完整报告」
+- [修复] 每日选股现货表列名兼容 `_code`/`代码`/`股票代码` 等别名，全市场失败降级自选股时不再报 `'code'` KeyError
+- [改进] 每日选股默认按全市场流动性候选池（`liquidity`），东财失败尝试新浪；不再在默认模式下用 STOCK_LIST/持仓降级扫描
+- [改进] 每日选股默认实用向：`balanced` 预设放宽阈值、保守表默认 `CONSERVATIVE_MODE=balanced`、强势表 Top 8 且触发约 4% 涨跌/乖离；宏观 `REQUIRE_*` 示例改为默认关闭
+- [新功能] 首页个股分析报告可「加入跟踪池」；跟踪复盘页支持搜索添加入池与单只移除；每日选股候选支持移出跟踪池（DELETE track-pool API）
+- [修复] 每日选股兼容新浪现货（无换手率列）：缺列时跳过换手率过滤，仍按成交额构建候选池
+- [改进] 每日选股全市场现货：复用 AkshareFetcher 东财缓存、启用东财补丁、efinance 备选通道、可配置 `DAILY_PICKS_SPOT_RETRIES`
+- [改进] 每日选股数据完整性：`DAILY_PICKS_REQUIRE_FULL_SPOT` 禁止新浪降级扫描；`DAILY_PICKS_FAIL_OPEN` 默认 false（缺数据不放行）
+
+- [新功能] Portfolio 从 `holdings_snapshot.json` 自动同步持仓（`POST /api/v1/portfolio/sync-holdings`），Web 持仓页打开即导入成交与快照
+- [新功能] 跟踪池 CRM 字段：`entry_reason`/目标价/止损/状态机；手动入池 15–60 字必填；自动入池默认仅 Momentum Top 2；每日选股页「加入跟踪池」；合并跟踪池至全量分析列表
+- [新功能] 跟踪池 Stock Memory：`--stock-memory`、自动入池、`review_log`/`stock_profiles`、机器判定昨日预测对错 + LLM 解释；Web 侧栏「跟踪复盘」与 API `stock-memory/*`，见 `docs/stock-memory.md`
+- [新功能] 每日选股双表输出：保守推荐（Winrate）+ 强势观察（Momentum）；外围扩展美股/港股/亚洲指数与综合情绪（`DAILY_PICKS_DUAL_TABLE` / `DAILY_PICKS_INCLUDE_GLOBAL`）
+- [改进] 每日选股收盘后报告面向**下一 A 股交易日**；弱市不再整日禁扫，强势表始终可出；`balanced` 预设与 `.env` 数值覆盖更易调参
+- [修复] 每日选股：上证指数改用东财指数日线接口；现货/板块拉取重试；全市场失败时降级扫自选股
+- [改进] 每日选股支持 `DAILY_PICKS_MARKET_BOARDS=main,cyb` 仅扫沪深主板与创业板（排除科创板）
+- [改进] 每日选股胜率体系：`DAILY_PICKS_MODE` 预设、大盘强/震/弱三档、板块归属+资金流严选、近3日主力硬过滤、多因子综合分排序、历史快照与报告增强
+- [改进] 每日选股可选宏观过滤：大盘指数趋势、板块强度 Top%、近 5 日主力净流入（`DAILY_PICKS_REQUIRE_*`）
+- [新功能] Web 侧栏「每日选股」：一键触发量化扫描，展示并落盘 `reports/daily_picks_*.md`（`POST/GET /api/v1/analysis/daily-picks`）
+- [修复] Web 从 `raw_result` 解析次日操作时同时兼容 camelCase（`nextDayAction`）与 snake_case，修复 deep `toCamelCase` 后始终显示「暂无次日操作」
+- [改进] 次日计划：注入大盘环境/板块强度/主力资金流/持仓成本风控（`trading_action_context`），强制 `next_day_action` 三行格式（主操作+止盈止损价位+比例），被动「观察」时规则兜底
+- [改进] 流水线注入 `intraday_session`（收盘涨跌、振幅、冲高回落结构），与券商截图 `user_holdings` 分口径喂给 LLM，由模型综合生成 `next_day_action` 而非仅列指标
+- [改进] Web 历史报告概览与「完整报告」Markdown 展示 `次日操作`（`summary.next_day_action` / `position_advice.next_day_action`）
+- [新功能] 可选「每日量化选股」：`--daily-picks` / `DAILY_PICKS_ENABLED`，输出明日潜力介入候选 Top N（硬过滤 + 技术分排序，含风险说明），见 `docs/daily-picks.md`
+- [修复] 大盘复盘：TickFlow 指数与东财偏差过大时自动回退；盘面温度以涨跌家数与主板指数为准，并注入全A/主板涨跌幅中位数
+
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
+- [改进] A 股在线搜索无结果时自动用 AkShare `stock_news_em` 东财新闻兜底，无需搜索 API Key。
+- [修复] AkShare 东财新闻兜底成功后写入 `news_intel` 数据库，Web「资讯动态」与历史新闻 API 可展示时效窗口内的最新条目。
+- [修复] `stock_individual_fund_flow` 按沪/深/北交所传入 `market` 参数，并解析最新交易日主力净流入及近 5/10 日累计，修复 A 股主力资金流长期「数据缺失」。
+- [新功能] 支持从券商持仓截图识别成本/现价/当日盈亏并保存 `data/holdings_snapshot.json`，分析时注入持仓上下文并生成「次日操作」建议（API：`POST /api/v1/stocks/extract-holdings-from-image`）。
+- [修复] AkShare 基本面适配器正确解析 `stock_financial_abstract` 透视表、接入新浪三大报表，并修正业绩预告接口 `date` 参数。
+- [改进] 筹码分布 `stock_cyq_em` 增加重试与退避，拉取失败时报告仍标注缺失。
 - [修复] 抽出 LiteLLM 生成参数适配层，对严格 temperature 模型按请求临时固定或省略参数，避免 GPT-5 / o 系列与 Kimi K2.6 拒绝默认温度请求。
 - [改进] LiteLLM 参数错误支持一次请求内自动修正重试，并在成功后进程内缓存策略，降低新模型参数兼容问题的人工配置成本。
 - [文档] 补充 Issue #1316 参数自愈改动的外部兼容依据、运行时配置清理边界与回滚证据；并在 `tests/test_system_config_service.py` 增加清理路径下 `LLM_TEMPERATURE` 保持不变的回归用例。

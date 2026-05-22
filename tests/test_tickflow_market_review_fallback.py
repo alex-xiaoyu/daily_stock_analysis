@@ -54,16 +54,46 @@ class _DummyTickFlowFetcher:
 class TestTickFlowMarketReviewFallback(unittest.TestCase):
     def test_manager_prefers_tickflow_indices_when_available(self):
         manager = DataFetcherManager.__new__(DataFetcherManager)
-        fallback = _DummyFetcher("AkshareFetcher", indices=[{"code": "fallback"}])
+        consistent = [
+            {"code": "000001", "change_pct": -2.0},
+            {"code": "399001", "change_pct": -2.1},
+        ]
+        fallback = _DummyFetcher("AkshareFetcher", indices=consistent)
         manager._fetchers = [fallback]
         manager._get_tickflow_fetcher = lambda: _DummyTickFlowFetcher(
-            indices=[{"code": "000001"}]
+            indices=[
+                {"code": "000001", "change_pct": -2.05},
+                {"code": "399001", "change_pct": -2.0},
+            ]
         )
 
         data = DataFetcherManager.get_main_indices(manager, region="cn")
 
-        self.assertEqual(data, [{"code": "000001"}])
-        self.assertEqual(fallback.index_calls, 0)
+        self.assertEqual(data[0]["code"], "000001")
+        self.assertEqual(fallback.index_calls, 1)
+
+    def test_manager_replaces_tickflow_when_anchor_indices_diverge(self):
+        manager = DataFetcherManager.__new__(DataFetcherManager)
+        fallback = _DummyFetcher(
+            "AkshareFetcher",
+            indices=[
+                {"code": "000001", "change_pct": -2.04},
+                {"code": "399001", "change_pct": -1.8},
+            ],
+        )
+        manager._fetchers = [fallback]
+        manager._get_tickflow_fetcher = lambda: _DummyTickFlowFetcher(
+            indices=[
+                {"code": "000001", "change_pct": -0.18},
+                {"code": "399001", "change_pct": 0.05},
+                {"code": "000688", "change_pct": 3.2},
+            ]
+        )
+
+        data = DataFetcherManager.get_main_indices(manager, region="cn")
+
+        self.assertEqual(data, fallback.indices)
+        self.assertEqual(fallback.index_calls, 1)
 
     def test_manager_falls_back_when_tickflow_indices_fail(self):
         manager = DataFetcherManager.__new__(DataFetcherManager)

@@ -42,6 +42,7 @@ from src.services.history_service import HistoryService, MarkdownReportGeneratio
 from src.utils.data_processing import (
     normalize_model_used,
     extract_fundamental_detail_fields,
+    extract_next_day_action,
     extract_board_detail_fields,
 )
 
@@ -291,7 +292,8 @@ def get_history_detail(
                 get_sentiment_label(result.get("sentiment_score"), report_language)
                 if result.get("sentiment_score") is not None
                 else result.get("sentiment_label")
-            )
+            ),
+            next_day_action=extract_next_day_action(raw_result),
         )
         
         strategy = ReportStrategy(

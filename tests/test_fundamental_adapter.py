@@ -15,13 +15,55 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from data_provider.fundamental_adapter import (
     AkshareFundamentalAdapter,
+    _ashare_em_market_tag,
     _build_dividend_payload,
     _extract_latest_row,
     _parse_dividend_plan_to_per_share,
+    _parse_individual_fund_flow_df,
 )
 
 
 class TestFundamentalAdapter(unittest.TestCase):
+    def test_ashare_em_market_tag(self) -> None:
+        self.assertEqual(_ashare_em_market_tag("600519"), "sh")
+        self.assertEqual(_ashare_em_market_tag("300442"), "sz")
+        self.assertEqual(_ashare_em_market_tag("430047"), "bj")
+
+    def test_parse_individual_fund_flow_df_uses_latest_row_and_rolling_sums(self) -> None:
+        df = pd.DataFrame(
+            {
+                "日期": ["2026-05-16", "2026-05-19", "2026-05-20"],
+                "主力净流入-净额": [100.0, -50.0, 200.0],
+            }
+        )
+        parsed = _parse_individual_fund_flow_df(df)
+        self.assertEqual(parsed["main_net_inflow"], 200.0)
+        self.assertEqual(parsed["inflow_5d"], 250.0)
+        self.assertEqual(parsed["inflow_10d"], 250.0)
+
+    def test_get_capital_flow_passes_market_and_parses_timeseries(self) -> None:
+        adapter = AkshareFundamentalAdapter()
+        flow_df = pd.DataFrame(
+            {
+                "日期": ["2026-05-19", "2026-05-20"],
+                "主力净流入-净额": [-100.0, 300.0],
+            }
+        )
+
+        def _fake_call(candidates):
+            for func_name, kwargs in candidates:
+                if func_name == "stock_individual_fund_flow":
+                    self.assertEqual(kwargs.get("market"), "sz")
+                    return flow_df, func_name, []
+            return None, None, []
+
+        with patch.object(adapter, "_call_df_candidates", side_effect=_fake_call):
+            result = adapter.get_capital_flow("300442")
+
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["stock_flow"]["main_net_inflow"], 300.0)
+        self.assertEqual(result["stock_flow"]["inflow_5d"], 200.0)
+
     def test_parse_dividend_plan_to_per_share_supports_cn_patterns(self) -> None:
         self.assertAlmostEqual(_parse_dividend_plan_to_per_share("10派3元(含税)"), 0.3, places=6)
         self.assertAlmostEqual(_parse_dividend_plan_to_per_share("每10股派发2.5元"), 0.25, places=6)

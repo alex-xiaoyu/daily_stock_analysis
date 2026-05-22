@@ -13,7 +13,7 @@
 """
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional, Set
 from zoneinfo import ZoneInfo
 
@@ -162,6 +162,36 @@ def get_effective_trading_date(
     except Exception as e:
         logger.warning("trading_calendar.get_effective_trading_date fail-open: %s", e)
         return fallback_date
+
+
+def get_next_trading_date(
+    market: str = "cn",
+    current_time: Optional[datetime] = None,
+) -> date:
+    """
+    下一交易日（用于收盘后「明日选股」报告日期）。
+
+    例：5/21 19:00 A 股已收盘 → 返回 5/22（若开市）。
+    """
+    if not _XCALS_AVAILABLE:
+        base = get_effective_trading_date(market, current_time=current_time)
+        nxt = base + timedelta(days=1)
+        while nxt.weekday() >= 5:
+            nxt += timedelta(days=1)
+        return nxt
+
+    ex = MARKET_EXCHANGE.get(market)
+    if not ex:
+        return get_effective_trading_date(market, current_time=current_time)
+
+    try:
+        cal = xcals.get_calendar(ex)
+        anchor = get_effective_trading_date(market, current_time=current_time)
+        session = cal.date_to_session(anchor, direction="previous")
+        return cal.next_session(session).date()
+    except Exception as e:
+        logger.warning("get_next_trading_date fail-open: %s", e)
+        return get_effective_trading_date(market, current_time=current_time) + timedelta(days=1)
 
 
 def get_open_markets_today() -> Set[str]:

@@ -234,6 +234,8 @@ def parse_arguments() -> argparse.Namespace:
   python main.py --single-notify    # 启用单股推送模式（每分析完一只立即推送）
   python main.py --schedule         # 启用定时任务模式
   python main.py --market-review    # 仅运行大盘复盘
+  python main.py --daily-picks      # 仅运行每日量化选股（明日候选）
+  python main.py --stock-memory     # 跟踪池日复盘 + 档案更新
         '''
     )
 
@@ -302,6 +304,24 @@ def parse_arguments() -> argparse.Namespace:
         '--no-market-review',
         action='store_true',
         help='跳过大盘复盘分析'
+    )
+
+    parser.add_argument(
+        '--daily-picks',
+        action='store_true',
+        help='仅运行每日量化选股（输出明日潜力介入候选）'
+    )
+
+    parser.add_argument(
+        '--stock-memory',
+        action='store_true',
+        help='运行跟踪池日复盘（昨日预测 vs 今日走势，更新档案）'
+    )
+
+    parser.add_argument(
+        '--no-daily-picks',
+        action='store_true',
+        help='跳过每日量化选股（即使 DAILY_PICKS_ENABLED=true）'
     )
 
     parser.add_argument(
@@ -481,6 +501,19 @@ def run_full_analysis(
             skipped = set(effective_codes) - set(filtered_codes)
             logger.info("今日休市股票已跳过: %s", skipped)
         stock_codes = filtered_codes
+        if getattr(config, "stock_memory_merge_pool_into_stock_list", True):
+            try:
+                from src.services.stock_memory import get_active_track_pool_codes
+
+                pool_codes = get_active_track_pool_codes()
+                if pool_codes:
+                    stock_codes = sorted(set(stock_codes) | set(pool_codes))
+                    logger.info(
+                        "[StockMemory] 已将跟踪池 %d 只并入本次全量分析列表",
+                        len(pool_codes),
+                    )
+            except Exception as exc:
+                logger.warning("[StockMemory] 合并跟踪池到分析列表失败: %s", exc)
 
         # 命令行参数 --single-notify 覆盖配置（#55）
         if getattr(args, 'single_notify', False):
@@ -546,6 +579,33 @@ def run_full_analysis(
             # 如果有结果，赋值给 market_report 用于后续飞书文档生成
             if review_result:
                 market_report = review_result
+
+        # 3. 每日量化选股（可选，默认关闭）
+        if (
+            getattr(config, "daily_picks_enabled", False)
+            and not getattr(args, "no_daily_picks", False)
+            and not args.dry_run
+        ):
+            try:
+                from src.core.daily_picks import append_daily_picks_if_enabled
+
+                picks_md = append_daily_picks_if_enabled(
+                    config,
+                    analyzer=pipeline.analyzer,
+                )
+                if picks_md:
+                    logger.info("每日选股板块已生成并写入 reports/")
+            except Exception as exc:
+                logger.error("每日选股失败（不影响主流程）: %s", exc)
+
+        if getattr(config, "stock_memory_enabled", False) and not args.dry_run:
+            try:
+                from src.services.stock_memory import daily_run
+
+                path = daily_run(config, analyzer=pipeline.analyzer)
+                logger.info("跟踪池日报已生成: %s", path)
+            except Exception as exc:
+                logger.error("跟踪池日复盘失败（不影响主流程）: %s", exc)
 
         # Issue #190: 合并推送（个股+大盘复盘）
         if merge_notification and (results or market_report) and not args.no_notify:
@@ -911,6 +971,68 @@ def main() -> int:
                 send_notification=not args.no_notify,
                 override_region=effective_region,
             )
+            return 0
+
+        # 模式1b: 仅每日选股
+        if getattr(args, 'daily_picks', False):
+            from src.core.daily_picks import run_daily_picks, save_daily_picks_report
+            from src.core.market_review_runtime import build_market_review_runtime
+
+            if (
+                not getattr(args, 'force_run', False)
+                and getattr(config, 'trading_day_check_enabled', True)
+            ):
+                from src.core.trading_calendar import get_open_markets_today, compute_effective_region as _compute_region
+
+                open_markets = get_open_markets_today()
+                if _compute_region('cn', open_markets) == '':
+                    logger.info("今日非 A 股交易日，跳过每日选股。可使用 --force-run 强制执行。")
+                    return 0
+
+            logger.info("模式: 仅每日量化选股")
+            _, analyzer, _ = build_market_review_runtime(config)
+            report, target_date = run_daily_picks(config, analyzer=analyzer)
+            path = save_daily_picks_report(report, date_str=target_date)
+            logger.info("每日选股报告: %s", path)
+            if getattr(config, "stock_memory_enabled", False):
+                try:
+                    from src.services.stock_memory import daily_run
+
+                    mem_path = daily_run(config, analyzer=analyzer)
+                    logger.info("跟踪池日报: %s", mem_path)
+                except Exception as exc:
+                    logger.error("跟踪池日复盘失败: %s", exc)
+            if not args.no_notify:
+                from src.notification import NotificationService
+
+                notifier = NotificationService()
+                if notifier.is_available():
+                    notifier.send(
+                        f"📊 每日选股候选\n\n{report}",
+                        route_type="report",
+                    )
+            return 0
+
+        # 模式1c: 仅跟踪池日复盘
+        if getattr(args, "stock_memory", False):
+            from src.core.market_review_runtime import build_market_review_runtime
+            from src.services.stock_memory import daily_run
+
+            if (
+                not getattr(args, "force_run", False)
+                and getattr(config, "trading_day_check_enabled", True)
+            ):
+                from src.core.trading_calendar import get_open_markets_today, compute_effective_region as _compute_region
+
+                open_markets = get_open_markets_today()
+                if _compute_region("cn", open_markets) == "":
+                    logger.info("今日非 A 股交易日，跳过跟踪池复盘。可使用 --force-run 强制执行。")
+                    return 0
+
+            logger.info("模式: 跟踪池日复盘")
+            _, analyzer, _ = build_market_review_runtime(config)
+            path = daily_run(config, analyzer=analyzer)
+            logger.info("跟踪池日报: %s", path)
             return 0
 
         # 模式2: 定时任务模式

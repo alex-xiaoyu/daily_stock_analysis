@@ -1802,29 +1802,73 @@ class DataFetcherManager:
         logger.info(f"[股票名称] 批量获取完成，成功 {len(result)}/{len(stock_codes)}")
         return result
 
+    @staticmethod
+    def _normalize_index_code(code: str) -> str:
+        digits = "".join(ch for ch in str(code) if ch.isdigit())
+        if not digits:
+            return ""
+        return digits[-6:].zfill(6)
+
+    def _cn_main_indices_materially_differ(
+        self,
+        primary: List[Dict[str, Any]],
+        secondary: List[Dict[str, Any]],
+        threshold_pct: float = 1.0,
+    ) -> bool:
+        """Compare anchor index moves; large gaps usually mean stale TickFlow quotes."""
+        primary_map = {
+            self._normalize_index_code(item.get("code", "")): item for item in primary
+        }
+        secondary_map = {
+            self._normalize_index_code(item.get("code", "")): item for item in secondary
+        }
+        anchor_codes = ("000001", "399001", "000688")
+        diffs: List[float] = []
+        for code in anchor_codes:
+            left = primary_map.get(code)
+            right = secondary_map.get(code)
+            if not left or not right:
+                continue
+            left_pct = float(left.get("change_pct") or 0.0)
+            right_pct = float(right.get("change_pct") or 0.0)
+            diffs.append(abs(left_pct - right_pct))
+        if not diffs:
+            return False
+        return max(diffs) >= threshold_pct
+
     def get_main_indices(self, region: str = "cn") -> List[Dict[str, Any]]:
         """获取主要指数实时行情（自动切换数据源）"""
+        tickflow_data: Optional[List[Dict[str, Any]]] = None
         if region == "cn":
             tickflow_fetcher = self._get_tickflow_fetcher()
             if tickflow_fetcher is not None:
                 try:
-                    data = tickflow_fetcher.get_main_indices(region=region)
-                    if data:
+                    tickflow_data = tickflow_fetcher.get_main_indices(region=region)
+                    if tickflow_data:
                         logger.info("[TickFlowFetcher] 获取指数行情成功")
-                        return data
                 except Exception as e:
                     logger.warning(f"[TickFlowFetcher] 获取指数行情失败: {e}")
 
         for fetcher in self._fetchers:
             try:
                 data = fetcher.get_main_indices(region=region)
-                if data:
-                    logger.info(f"[{fetcher.name}] 获取指数行情成功")
-                    return data
+                if not data:
+                    continue
+                logger.info(f"[{fetcher.name}] 获取指数行情成功")
+                if region == "cn" and tickflow_data:
+                    if self._cn_main_indices_materially_differ(tickflow_data, data):
+                        logger.warning(
+                            "[DataFetcherManager] TickFlow 指数与 %s 偏差过大，采用 %s",
+                            fetcher.name,
+                            fetcher.name,
+                        )
+                        return data
+                    return tickflow_data
+                return data
             except Exception as e:
                 logger.warning(f"[{fetcher.name}] 获取指数行情失败: {e}")
                 continue
-        return []
+        return tickflow_data or []
 
     def get_market_stats(self) -> Dict[str, Any]:
         """获取市场涨跌统计（自动切换数据源）"""

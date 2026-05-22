@@ -32,6 +32,118 @@ export interface MarketReviewAccepted {
   taskId?: string;
 }
 
+export interface DailyPicksAccepted {
+  status: 'accepted';
+  message: string;
+  taskId?: string;
+}
+
+export interface DailyPicksLatest {
+  content?: string | null;
+  date?: string | null;
+  filename?: string | null;
+}
+
+export interface StockMemoryAccepted {
+  status: 'accepted';
+  message: string;
+  taskId?: string;
+}
+
+export interface StockMemoryLatest {
+  content?: string | null;
+  date?: string | null;
+  filename?: string | null;
+}
+
+export interface StockMemoryMissingDataItem {
+  key: string;
+  label: string;
+  detail: string;
+}
+
+export interface StockMemoryPoolSnapshot {
+  status?: string | null;
+  source?: string | null;
+  entryReason?: string | null;
+  lastReviewDate?: string | null;
+}
+
+export interface StockMemoryDashboardItem {
+  code: string;
+  name?: string | null;
+  pool: StockMemoryPoolSnapshot;
+  facts: Record<string, unknown>;
+  reportExcerpt?: string | null;
+  reviewStatus: string;
+}
+
+export interface StockMemoryDashboard {
+  reviewDate?: string | null;
+  targetTradeDate?: string | null;
+  bandPct: number;
+  judgmentRules: string[];
+  summary: Record<string, number>;
+  poolCount: number;
+  items: StockMemoryDashboardItem[];
+  hasReviewLog: boolean;
+  live: boolean;
+}
+
+export interface TrackPoolItem {
+  code: string;
+  name?: string | null;
+  status?: string | null;
+  source?: string | null;
+  enteredDate?: string | null;
+  costPrice?: number | null;
+  targetPrice?: number | null;
+  stopLossPrice?: number | null;
+  entryReason?: string | null;
+  expectedPeriod?: string | null;
+  notes?: string | null;
+  lastReviewDate?: string | null;
+}
+
+export interface TrackPoolAddRequest {
+  code: string;
+  name?: string;
+  entryReason: string;
+  source?: string;
+  targetPrice?: number | null;
+  stopLossPrice?: number | null;
+  expectedPeriod?: string;
+}
+
+export interface TrackPoolAddResponse {
+  added: boolean;
+  message: string;
+}
+
+/** 入池对话框通用标的（每日选股 / 首页个股分析等） */
+export interface TrackPoolDialogTarget {
+  code: string;
+  name?: string | null;
+  signalScore?: number | null;
+  compositeScore?: number | null;
+  inflow5d?: number | null;
+}
+
+export interface DailyPicksPickItem extends TrackPoolDialogTarget {
+  track?: string | null;
+}
+
+export interface DailyPicksPicksResponse {
+  date?: string | null;
+  winrate: DailyPicksPickItem[];
+  momentum: DailyPicksPickItem[];
+}
+
+export interface TrackPoolResponse {
+  items: TrackPoolItem[];
+  count: number;
+}
+
 // ============ Report Types ============
 
 export type ReportLanguage = 'zh' | 'en';
@@ -70,6 +182,8 @@ export interface ReportSummary {
   trendPrediction: string;
   sentimentScore: number;
   sentimentLabel?: SentimentLabel;
+  /** 持仓场景次日一句话计划（position_advice.next_day_action） */
+  nextDayAction?: string;
 }
 
 /** Strategy section */
@@ -163,6 +277,8 @@ export interface TaskStatus {
   progress?: number;
   result?: AnalysisResult;
   marketReviewReport?: string;
+  dailyPicksReport?: string;
+  stockMemoryReport?: string;
   error?: string;
   stockName?: string;
   originalQuery?: string;

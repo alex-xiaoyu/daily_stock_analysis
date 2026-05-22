@@ -86,6 +86,9 @@ class MarketOverview:
     limit_up_count: int = 0             # 涨停家数
     limit_down_count: int = 0           # 跌停家数
     total_amount: float = 0.0           # 两市成交额（亿元）
+    median_change_pct: Optional[float] = None       # 全A涨跌幅中位数(%)
+    mean_change_pct: Optional[float] = None         # 全A涨跌幅均值(%)
+    main_board_median_change_pct: Optional[float] = None  # 主板(剔除创/科/北)中位数(%)
     # north_flow: float = 0.0           # 北向资金净流入（亿元）- 已废弃，接口不可用
     
     # 板块涨幅榜
@@ -364,6 +367,9 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 overview.limit_up_count = stats.get('limit_up_count', 0)
                 overview.limit_down_count = stats.get('limit_down_count', 0)
                 overview.total_amount = stats.get('total_amount', 0.0)
+                overview.median_change_pct = stats.get('median_change_pct')
+                overview.mean_change_pct = stats.get('mean_change_pct')
+                overview.main_board_median_change_pct = stats.get('main_board_median_change_pct')
 
                 logger.info(f"[大盘] 涨:{overview.up_count} 跌:{overview.down_count} 平:{overview.flat_count} "
                           f"涨停:{overview.limit_up_count} 跌停:{overview.limit_down_count} "
@@ -640,9 +646,17 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 reasons.append(f"上涨家数占比 {up_ratio:.0%}，亏钱效应较强")
             else:
                 reasons.append(f"上涨家数占比 {up_ratio:.0%}，市场分化")
-        if overview.indices:
+        main_changes = self._main_board_index_changes(overview.indices)
+        if main_changes:
+            avg_change = sum(main_changes) / len(main_changes)
+            reasons.append(f"主板指数(上证+深证)平均 {avg_change:+.2f}%")
+        elif overview.indices:
             avg_change = sum(idx.change_pct for idx in overview.indices) / len(overview.indices)
             reasons.append(f"主要指数平均涨跌幅 {avg_change:+.2f}%")
+        if overview.median_change_pct is not None:
+            reasons.append(f"全A涨跌幅中位数 {overview.median_change_pct:+.2f}%")
+        if overview.main_board_median_change_pct is not None:
+            reasons.append(f"主板个股中位数 {overview.main_board_median_change_pct:+.2f}%")
         if overview.limit_up_count or overview.limit_down_count:
             reasons.append(f"涨跌停差 {overview.limit_up_count - overview.limit_down_count:+d}")
         if not reasons and overview.total_amount:
@@ -662,9 +676,15 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 reasons.append(f"advancers ratio {up_ratio:.0%}, downside pressure dominates")
             else:
                 reasons.append(f"advancers ratio {up_ratio:.0%}, breadth is mixed")
-        if overview.indices:
+        main_changes = self._main_board_index_changes(overview.indices)
+        if main_changes:
+            avg_change = sum(main_changes) / len(main_changes)
+            reasons.append(f"main-board index average {avg_change:+.2f}%")
+        elif overview.indices:
             avg_change = sum(idx.change_pct for idx in overview.indices) / len(overview.indices)
             reasons.append(f"average major-index change {avg_change:+.2f}%")
+        if overview.median_change_pct is not None:
+            reasons.append(f"median A-share change {overview.median_change_pct:+.2f}%")
         if overview.limit_up_count or overview.limit_down_count:
             reasons.append(f"limit-up/down spread {overview.limit_up_count - overview.limit_down_count:+d}")
         if not reasons and overview.total_amount:
@@ -814,6 +834,33 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         return value.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
 
     @staticmethod
+    def _breadth_change_lines_zh(overview: MarketOverview) -> str:
+        lines: List[str] = []
+        if overview.median_change_pct is not None:
+            lines.append(f"- 全A涨跌幅中位数: {overview.median_change_pct:+.2f}%")
+        if overview.main_board_median_change_pct is not None:
+            lines.append(
+                f"- 主板个股涨跌幅中位数: {overview.main_board_median_change_pct:+.2f}%"
+            )
+        if overview.mean_change_pct is not None:
+            lines.append(f"- 全A涨跌幅均值: {overview.mean_change_pct:+.2f}%")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _breadth_change_lines_en(overview: MarketOverview) -> str:
+        lines: List[str] = []
+        if overview.median_change_pct is not None:
+            lines.append(f"- Median A-share change: {overview.median_change_pct:+.2f}%")
+        if overview.main_board_median_change_pct is not None:
+            lines.append(
+                "- Main-board stock median change: "
+                f"{overview.main_board_median_change_pct:+.2f}%"
+            )
+        if overview.mean_change_pct is not None:
+            lines.append(f"- Mean A-share change: {overview.mean_change_pct:+.2f}%")
+        return "\n".join(lines)
+
+    @staticmethod
     def _describe_turnover(total_amount: float) -> str:
         if total_amount >= 15000:
             return "高活跃度"
@@ -823,13 +870,35 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             return "缩量观望"
         return "暂无数据"
 
+    @staticmethod
+    def _main_board_index_changes(indices: List[MarketIndex]) -> List[float]:
+        """主板锚点：上证 + 深证（不含创业板/科创50等成长风格指数）。"""
+        anchor_names = {"上证指数", "深证成指"}
+        anchor_codes = {"000001", "399001", "sh000001", "sz399001"}
+        changes: List[float] = []
+        for idx in indices:
+            code = str(idx.code or "")
+            digits = "".join(ch for ch in code if ch.isdigit())[-6:]
+            if idx.name in anchor_names or digits in anchor_codes or code.endswith(("000001", "399001")):
+                if idx.change_pct is not None:
+                    changes.append(float(idx.change_pct))
+        return changes
+
     def _build_market_temperature(self, overview: MarketOverview) -> tuple[int, str]:
         participants = overview.up_count + overview.down_count
         breadth_score = 50
+        up_ratio = 0.0
         if participants:
-            breadth_score = int(overview.up_count / participants * 100)
+            up_ratio = overview.up_count / participants
+            breadth_score = int(up_ratio * 100)
 
-        index_changes = [idx.change_pct for idx in overview.indices if idx.change_pct is not None]
+        index_changes = self._main_board_index_changes(overview.indices)
+        if not index_changes:
+            index_changes = [
+                float(idx.change_pct)
+                for idx in overview.indices
+                if idx.change_pct is not None
+            ]
         index_score = 50
         if index_changes:
             avg_change = sum(index_changes) / len(index_changes)
@@ -840,7 +909,15 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if limit_total:
             limit_score = int(overview.limit_up_count / limit_total * 100)
 
-        score = int(round(breadth_score * 0.45 + index_score * 0.35 + limit_score * 0.20))
+        score = int(round(breadth_score * 0.55 + index_score * 0.30 + limit_score * 0.15))
+
+        severe_breadth = participants > 0 and (
+            up_ratio <= 0.25 or overview.down_count >= overview.up_count * 3
+        )
+        if severe_breadth:
+            score = min(score, max(10, breadth_score + 5))
+            if index_changes and sum(index_changes) / len(index_changes) > -0.5:
+                score = min(score, 35)
         if self._get_review_language() == "en":
             if score >= 70:
                 label = "risk-on"
@@ -894,10 +971,12 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         sector_block = ""
         if review_language == "en":
             if self.profile.has_market_stats:
+                breadth_extra = self._breadth_change_lines_en(overview)
+                breadth_extra_block = f"\n{breadth_extra}" if breadth_extra else ""
                 stats_block = f"""## Market Breadth
 - Advancers: {overview.up_count} | Decliners: {overview.down_count} | Flat: {overview.flat_count}
 - Limit-up: {overview.limit_up_count} | Limit-down: {overview.limit_down_count}
-- Turnover: {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"""
+- Turnover: {overview.total_amount:.0f} ({self._get_turnover_unit_label()}){breadth_extra_block}"""
             else:
                 stats_block = "## Market Breadth\n(No equivalent advance/decline statistics are available for this market.)"
 
@@ -909,10 +988,12 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
                 sector_block = "## Sector Performance\n(Sector data not available for this market.)"
         else:
             if self.profile.has_market_stats:
+                breadth_extra = self._breadth_change_lines_zh(overview)
+                breadth_extra_block = f"\n{breadth_extra}" if breadth_extra else ""
                 stats_block = f"""## 市场概况
 - 上涨: {overview.up_count} 家 | 下跌: {overview.down_count} 家 | 平盘: {overview.flat_count} 家
 - 涨停: {overview.limit_up_count} 家 | 跌停: {overview.limit_down_count} 家
-- 两市成交额: {overview.total_amount:.0f} 亿元"""
+- 两市成交额: {overview.total_amount:.0f} 亿元{breadth_extra_block}"""
             else:
                 stats_block = "## 市场概况\n（该市场暂无涨跌家数等统计）"
 
@@ -1014,6 +1095,8 @@ Output the report content directly, no extra commentary.
 - emoji 仅在标题处少量使用（每个标题最多1个）
 - 报告要像交易员盘后工作台：先给结论，再按数据表、主线、催化、计划展开
 - 不要重复列出已由系统注入的表格数据；正文负责解释表格背后的含义
+- 当下跌家数远超上涨家数、或全A/主板中位数为明显负值时，盘面结论必须为偏弱/防守，禁止用个别指数上涨描述为“偏暖/强势”
+- 描述主板走势时优先引用上证指数、深证成指及「主板个股中位数」，不要仅用科创50/创业板涨跌替代主板判断
 
 ---
 

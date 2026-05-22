@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -42,6 +43,20 @@ from api.v1.schemas.analysis import (
     DuplicateTaskErrorResponse,
     MarketReviewRequest,
     MarketReviewAccepted,
+    DailyPicksAccepted,
+    DailyPicksLatestResponse,
+    StockMemoryAccepted,
+    StockMemoryLatestResponse,
+    StockMemoryDashboardResponse,
+    StockMemoryDashboardItem,
+    StockMemoryPoolSnapshot,
+    TrackPoolItem,
+    TrackPoolResponse,
+    TrackPoolAddRequest,
+    TrackPoolAddResponse,
+    TrackPoolPatchRequest,
+    DailyPicksPicksResponse,
+    DailyPicksPickItem,
 )
 from api.v1.schemas.common import ErrorResponse
 from api.v1.schemas.history import (
@@ -74,6 +89,7 @@ from src.utils.data_processing import (
     normalize_model_used,
     parse_json_field,
     extract_fundamental_detail_fields,
+    extract_next_day_action,
     extract_board_detail_fields,
 )
 
@@ -82,6 +98,90 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _SUPPORTED_FREE_TEXT_RE = re.compile(r"^[A-Za-z0-9.*\-+\u3400-\u9fff\s]+$")
+
+_daily_picks_lock = threading.Lock()
+_daily_picks_running = False
+
+_stock_memory_lock = threading.Lock()
+_stock_memory_running = False
+
+
+def _try_acquire_daily_picks_lock() -> bool:
+    global _daily_picks_running
+    with _daily_picks_lock:
+        if _daily_picks_running:
+            return False
+        _daily_picks_running = True
+        return True
+
+
+def _release_daily_picks_lock() -> None:
+    global _daily_picks_running
+    with _daily_picks_lock:
+        _daily_picks_running = False
+
+
+def _daily_picks_reports_dir() -> Path:
+    return Path(__file__).resolve().parents[3] / "reports"
+
+
+def _resolve_latest_daily_picks_path() -> Optional[Path]:
+    reports_dir = _daily_picks_reports_dir()
+    if not reports_dir.is_dir():
+        return None
+    candidates = sorted(
+        reports_dir.glob("daily_picks_*.md"),
+        key=lambda item: item.stat().st_mtime,
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+def _daily_picks_date_from_path(path: Path) -> Optional[str]:
+    stem = path.stem
+    if not stem.startswith("daily_picks_") or len(stem) < len("daily_picks_YYYYMMDD"):
+        return None
+    suffix = stem.removeprefix("daily_picks_")
+    if len(suffix) != 8 or not suffix.isdigit():
+        return None
+    return f"{suffix[:4]}-{suffix[4:6]}-{suffix[6:8]}"
+
+
+def _try_acquire_stock_memory_lock() -> bool:
+    global _stock_memory_running
+    with _stock_memory_lock:
+        if _stock_memory_running:
+            return False
+        _stock_memory_running = True
+        return True
+
+
+def _release_stock_memory_lock() -> None:
+    global _stock_memory_running
+    with _stock_memory_lock:
+        _stock_memory_running = False
+
+
+def _resolve_latest_stock_memory_path() -> Optional[Path]:
+    reports_dir = _daily_picks_reports_dir()
+    if not reports_dir.is_dir():
+        return None
+    candidates = sorted(
+        reports_dir.glob("stock_memory_*.md"),
+        key=lambda item: item.stat().st_mtime,
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+def _stock_memory_date_from_path(path: Path) -> Optional[str]:
+    stem = path.stem
+    if not stem.startswith("stock_memory_") or len(stem) < len("stock_memory_YYYYMMDD"):
+        return None
+    suffix = stem.removeprefix("stock_memory_")
+    if len(suffix) != 8 or not suffix.isdigit():
+        return None
+    return f"{suffix[:4]}-{suffix[4:6]}-{suffix[6:8]}"
 
 
 def _market_review_lock_path(config: Config) -> Path:
@@ -140,6 +240,38 @@ def _run_market_review_background(
         return {"result": report}
     finally:
         _release_market_review_lock(lock_token)
+
+
+def _run_daily_picks_background(config: Optional[Config] = None) -> Dict[str, str]:
+    """Run daily stock selection after the API response has been accepted."""
+    from src.core.daily_picks import run_daily_picks, save_daily_picks_report
+
+    runtime_config = config or get_config_dep()
+    try:
+        content, target_date = run_daily_picks(runtime_config)
+        if not content or not content.strip():
+            raise RuntimeError("每日选股未返回可持久化报告")
+        save_daily_picks_report(content, date_str=target_date)
+        return {"result": content}
+    finally:
+        _release_daily_picks_lock()
+
+
+def _run_stock_memory_background(config: Optional[Config] = None) -> Dict[str, str]:
+    """Run track-pool daily review after the API response has been accepted."""
+    from src.core.market_review_runtime import build_market_review_runtime
+    from src.services.stock_memory import daily_run
+
+    runtime_config = config or get_config_dep()
+    try:
+        _, analyzer, _ = build_market_review_runtime(runtime_config)
+        report_path = daily_run(runtime_config, analyzer=analyzer)
+        content = report_path.read_text(encoding="utf-8")
+        if not content or not content.strip():
+            raise RuntimeError("跟踪池日复盘未返回可持久化报告")
+        return {"result": content}
+    finally:
+        _release_stock_memory_lock()
 
 
 def _invalid_analysis_input_error() -> HTTPException:
@@ -536,6 +668,357 @@ def trigger_market_review(
 
 
 # ============================================================
+# POST /daily-picks - 触发每日选股扫描
+# GET /daily-picks/latest - 读取最近一次落盘报告
+# ============================================================
+
+@router.get(
+    "/daily-picks/latest",
+    response_model=DailyPicksLatestResponse,
+    summary="获取最近一次每日选股报告",
+    description="读取 reports/daily_picks_YYYYMMDD.md 中最新一份，用于页面初始展示。",
+)
+def get_latest_daily_picks() -> DailyPicksLatestResponse:
+    path = _resolve_latest_daily_picks_path()
+    if path is None:
+        return DailyPicksLatestResponse(content=None, date=None, filename=None)
+
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.warning("读取每日选股报告失败: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "read_daily_picks_failed",
+                "message": "读取每日选股报告失败",
+            },
+        ) from exc
+
+    return DailyPicksLatestResponse(
+        content=content,
+        date=_daily_picks_date_from_path(path),
+        filename=path.name,
+    )
+
+
+@router.post(
+    "/daily-picks",
+    response_model=DailyPicksAccepted,
+    status_code=202,
+    responses={
+        202: {"description": "每日选股任务已接受", "model": DailyPicksAccepted},
+        409: {"description": "每日选股正在执行", "model": ErrorResponse},
+        500: {"description": "提交失败", "model": ErrorResponse},
+    },
+    summary="触发每日选股扫描",
+    description="提交后台任务，全市场/混合池量化过滤并生成明日潜力介入候选报告。",
+)
+def trigger_daily_picks(
+    config: Config = Depends(get_config_dep),
+) -> DailyPicksAccepted:
+    """Trigger daily stock selection from Web/API without blocking the request."""
+    if not _try_acquire_daily_picks_lock():
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "duplicate_daily_picks",
+                "message": "每日选股正在执行中，请稍后再试",
+            },
+        )
+
+    try:
+        task_id = uuid.uuid4().hex
+        task = get_task_queue().submit_background_task(
+            lambda: _run_daily_picks_background(config=config),
+            stock_code="daily_picks",
+            stock_name="每日选股",
+            message="每日选股任务已提交",
+            task_id=task_id,
+        )
+    except Exception:
+        _release_daily_picks_lock()
+        raise
+
+    return DailyPicksAccepted(
+        status="accepted",
+        message="每日选股任务已提交，完成后会保存到 reports/daily_picks_*.md",
+        task_id=task.task_id,
+    )
+
+
+# ============================================================
+# GET /stock-memory/track-pool - 跟踪池列表
+# GET /stock-memory/latest - 最近一次跟踪复盘报告
+# POST /stock-memory - 触发跟踪池日复盘
+# ============================================================
+
+@router.get(
+    "/stock-memory/track-pool",
+    response_model=TrackPoolResponse,
+    summary="获取跟踪池列表",
+    description="读取 data/track_pool.json，用于 Web 展示当前跟踪标的。",
+)
+def _track_pool_item_from_dict(entry: Dict[str, Any]) -> TrackPoolItem:
+    return TrackPoolItem(
+        code=str(entry.get("code") or ""),
+        name=entry.get("name"),
+        status=entry.get("status"),
+        source=entry.get("source"),
+        entered_date=entry.get("entered_date"),
+        cost_price=entry.get("cost_price"),
+        target_price=entry.get("target_price"),
+        stop_loss_price=entry.get("stop_loss_price"),
+        entry_reason=entry.get("entry_reason"),
+        expected_period=entry.get("expected_period"),
+        notes=entry.get("notes"),
+        last_review_date=entry.get("last_review_date"),
+    )
+
+
+def get_track_pool() -> TrackPoolResponse:
+    from src.services.stock_memory import load_track_pool
+
+    raw = load_track_pool()
+    items = [_track_pool_item_from_dict(entry) for entry in raw if entry.get("code")]
+    return TrackPoolResponse(items=items, count=len(items))
+
+
+@router.post(
+    "/stock-memory/track-pool/from-pick",
+    response_model=TrackPoolAddResponse,
+    summary="从选股结果加入跟踪池",
+    description="必须提供 15–60 字入池理由。",
+)
+def add_track_pool_from_pick(body: TrackPoolAddRequest) -> TrackPoolAddResponse:
+    from src.services.stock_memory import add_to_track_pool
+
+    try:
+        added = add_to_track_pool(
+            body.code,
+            body.name or body.code,
+            source=body.source or "daily_picks_manual",
+            entry_reason=body.entry_reason,
+            target_price=body.target_price,
+            stop_loss_price=body.stop_loss_price,
+            expected_period=body.expected_period or "短线3-8天",
+            require_reason=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_entry_reason", "message": str(exc)},
+        ) from exc
+
+    if not added:
+        return TrackPoolAddResponse(added=False, message="该股票已在跟踪池中")
+    return TrackPoolAddResponse(added=True, message="已加入跟踪池")
+
+
+@router.patch(
+    "/stock-memory/track-pool/{code}",
+    response_model=TrackPoolAddResponse,
+    summary="更新跟踪池条目",
+)
+def patch_track_pool_item(code: str, body: TrackPoolPatchRequest) -> TrackPoolAddResponse:
+    from src.services.stock_memory import update_track_pool_item
+
+    patch = body.model_dump(exclude_unset=True)
+    if not patch:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "empty_patch", "message": "未提供可更新字段"},
+        )
+    try:
+        ok = update_track_pool_item(code, patch=patch)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "validation_error", "message": str(exc)},
+        ) from exc
+    if not ok:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "not_found", "message": "跟踪池中无该股票"},
+        )
+    return TrackPoolAddResponse(added=True, message="已更新")
+
+
+@router.delete(
+    "/stock-memory/track-pool/{code}",
+    response_model=TrackPoolAddResponse,
+    summary="从跟踪池移除标的",
+)
+def delete_track_pool_item(code: str) -> TrackPoolAddResponse:
+    from src.services.stock_memory import remove_from_track_pool
+
+    if not remove_from_track_pool(code):
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "not_found", "message": "跟踪池中无该股票"},
+        )
+    return TrackPoolAddResponse(added=False, message="已从跟踪池移除")
+
+
+@router.get(
+    "/daily-picks/picks",
+    response_model=DailyPicksPicksResponse,
+    summary="获取最近一次选股结构化结果",
+    description="供 Web「加入跟踪池」按钮使用，数据来自 daily_picks_history.json。",
+)
+def get_latest_daily_picks_structured() -> DailyPicksPicksResponse:
+    from src.services.daily_picks_history import load_history
+
+    history = load_history()
+    if not history:
+        return DailyPicksPicksResponse()
+
+    last = history[-1]
+    win_raw = list(last.get("picks") or [])
+    mom_raw = list(last.get("momentum_picks") or [])
+    if not mom_raw:
+        mom_raw = [p for p in win_raw if p.get("track") == "momentum"]
+        win_raw = [p for p in win_raw if p.get("track") != "momentum"]
+
+    def _to_item(row: Dict[str, Any]) -> DailyPicksPickItem:
+        return DailyPicksPickItem(
+            code=str(row.get("code") or ""),
+            name=row.get("name"),
+            signal_score=row.get("signal_score"),
+            composite_score=row.get("composite_score"),
+            inflow_5d=row.get("inflow_5d"),
+            track=row.get("track"),
+        )
+
+    return DailyPicksPicksResponse(
+        date=last.get("date"),
+        winrate=[_to_item(p) for p in win_raw if p.get("code")],
+        momentum=[_to_item(p) for p in mom_raw if p.get("code")],
+    )
+
+
+@router.get(
+    "/stock-memory/dashboard",
+    response_model=StockMemoryDashboardResponse,
+    summary="跟踪复盘可视化面板",
+    description=(
+        "返回跟踪池逐股机器判定、判断依据与缺失数据；"
+        "默认读 data/review_log 最新一份，?live=true 可实时拉行情（较慢）。"
+    ),
+)
+def get_stock_memory_dashboard(
+    live: bool = Query(False, description="是否实时构建 facts（需网络）"),
+    config=Depends(get_config_dep),
+) -> StockMemoryDashboardResponse:
+    from src.services.stock_memory import build_review_dashboard
+
+    raw = build_review_dashboard(config, live=live)
+    items = []
+    for row in raw.get("items") or []:
+        pool_raw = row.get("pool") or {}
+        items.append(
+            StockMemoryDashboardItem(
+                code=str(row.get("code") or ""),
+                name=row.get("name"),
+                pool=StockMemoryPoolSnapshot(
+                    status=pool_raw.get("status"),
+                    source=pool_raw.get("source"),
+                    entry_reason=pool_raw.get("entry_reason"),
+                    last_review_date=pool_raw.get("last_review_date"),
+                ),
+                facts=row.get("facts") or {},
+                report_excerpt=row.get("report_excerpt"),
+                review_status=str(row.get("review_status") or "not_reviewed"),
+            )
+        )
+    return StockMemoryDashboardResponse(
+        review_date=raw.get("review_date"),
+        target_trade_date=raw.get("target_trade_date"),
+        band_pct=float(raw.get("band_pct") or 1.5),
+        judgment_rules=list(raw.get("judgment_rules") or []),
+        summary=dict(raw.get("summary") or {}),
+        pool_count=int(raw.get("pool_count") or 0),
+        items=items,
+        has_review_log=bool(raw.get("has_review_log")),
+        live=bool(raw.get("live")),
+    )
+
+
+@router.get(
+    "/stock-memory/latest",
+    response_model=StockMemoryLatestResponse,
+    summary="获取最近一次跟踪复盘报告",
+    description="读取 reports/stock_memory_YYYYMMDD.md 中最新一份。",
+)
+def get_latest_stock_memory() -> StockMemoryLatestResponse:
+    path = _resolve_latest_stock_memory_path()
+    if path is None:
+        return StockMemoryLatestResponse(content=None, date=None, filename=None)
+
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.warning("读取跟踪复盘报告失败: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "error": "read_stock_memory_failed",
+                "message": "读取跟踪复盘报告失败",
+            },
+        ) from exc
+
+    return StockMemoryLatestResponse(
+        content=content,
+        date=_stock_memory_date_from_path(path),
+        filename=path.name,
+    )
+
+
+@router.post(
+    "/stock-memory",
+    response_model=StockMemoryAccepted,
+    status_code=202,
+    responses={
+        202: {"description": "跟踪复盘任务已接受", "model": StockMemoryAccepted},
+        409: {"description": "跟踪复盘正在执行", "model": ErrorResponse},
+        500: {"description": "提交失败", "model": ErrorResponse},
+    },
+    summary="触发跟踪池日复盘",
+    description="对 track_pool 内标的做昨日预测 vs 今日走势复盘，并更新个股档案。",
+)
+def trigger_stock_memory(
+    config: Config = Depends(get_config_dep),
+) -> StockMemoryAccepted:
+    if not _try_acquire_stock_memory_lock():
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "duplicate_stock_memory",
+                "message": "跟踪池日复盘正在执行中，请稍后再试",
+            },
+        )
+
+    try:
+        task_id = uuid.uuid4().hex
+        task = get_task_queue().submit_background_task(
+            lambda: _run_stock_memory_background(config=config),
+            stock_code="stock_memory",
+            stock_name="跟踪复盘",
+            message="跟踪池日复盘任务已提交",
+            task_id=task_id,
+        )
+    except Exception:
+        _release_stock_memory_lock()
+        raise
+
+    return StockMemoryAccepted(
+        status="accepted",
+        message="跟踪池日复盘已提交，完成后会保存到 reports/stock_memory_*.md",
+        task_id=task.task_id,
+    )
+
+
+# ============================================================
 # GET /tasks - 获取任务列表
 # ============================================================
 
@@ -727,12 +1210,22 @@ def get_analysis_status(task_id: str) -> TaskStatus:
     if task:
         result: Optional[AnalysisResultResponse] = None
         market_review_report = None
+        daily_picks_report = None
+        stock_memory_report = None
 
         if task.status == TaskStatusEnum.COMPLETED and isinstance(task.result, dict):
             if task.stock_code == "market_review":
                 report_text = task.result.get("result")
                 if isinstance(report_text, str) and report_text.strip():
                     market_review_report = report_text
+            elif task.stock_code == "daily_picks":
+                report_text = task.result.get("result")
+                if isinstance(report_text, str) and report_text.strip():
+                    daily_picks_report = report_text
+            elif task.stock_code == "stock_memory":
+                report_text = task.result.get("result")
+                if isinstance(report_text, str) and report_text.strip():
+                    stock_memory_report = report_text
             else:
                 try:
                     result = AnalysisResultResponse.model_validate(task.result)
@@ -748,6 +1241,8 @@ def get_analysis_status(task_id: str) -> TaskStatus:
             progress=task.progress,
             result=result,
             market_review_report=market_review_report,
+            daily_picks_report=daily_picks_report,
+            stock_memory_report=stock_memory_report,
             error=task.error,
             stock_name=task.stock_name,
             original_query=task.original_query,
@@ -831,6 +1326,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
                     operation_advice=record.operation_advice,
                     trend_prediction=record.trend_prediction,
                     analysis_summary=record.analysis_summary,
+                    next_day_action=extract_next_day_action(raw_result),
                 ),
                 strategy=ReportStrategy(
                     ideal_buy=_stringify_report_strategy_value(getattr(record, 'ideal_buy', None)),
@@ -966,12 +1462,17 @@ def _build_analysis_report(
         model_used=normalize_model_used(meta_data.get("model_used")),
     )
 
+    next_day_action = summary_data.get("next_day_action")
+    if not next_day_action:
+        next_day_action = extract_next_day_action(details_data)
+
     summary = ReportSummary(
         analysis_summary=summary_data.get("analysis_summary"),
         operation_advice=summary_data.get("operation_advice"),
         trend_prediction=summary_data.get("trend_prediction"),
         sentiment_score=summary_data.get("sentiment_score"),
-        sentiment_label=summary_data.get("sentiment_label")
+        sentiment_label=summary_data.get("sentiment_label"),
+        next_day_action=next_day_action,
     )
 
     strategy = None

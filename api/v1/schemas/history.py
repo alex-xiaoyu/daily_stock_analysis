@@ -135,6 +135,10 @@ class ReportSummary(BaseModel):
         description="情绪评分（历史数据可能超出 0-100 范围，读取时不做约束）",
     )
     sentiment_label: Optional[str] = Field(None, description="情绪标签")
+    next_day_action: Optional[str] = Field(
+        None,
+        description="持仓场景下的次日一句话操作计划（来自 position_advice.next_day_action）",
+    )
 
 
 class ReportStrategy(BaseModel):

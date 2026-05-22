@@ -10,7 +10,7 @@
 3. 定义异步任务队列相关模型
 """
 
-from typing import Optional, List, Any
+from typing import Optional, List, Any, Dict
 from enum import Enum
 
 from pydantic import AliasChoices, BaseModel, Field
@@ -113,6 +113,172 @@ class MarketReviewAccepted(BaseModel):
         None,
         description="任务 ID（仅当任务实际提交时返回）",
     )
+
+
+class DailyPicksAccepted(BaseModel):
+    """Daily stock picks background task accepted response."""
+
+    status: str = Field("accepted", description="提交状态")
+    message: str = Field(..., description="提示信息")
+    task_id: Optional[str] = Field(
+        None,
+        description="任务 ID（仅当任务实际提交时返回）",
+    )
+
+
+class DailyPicksLatestResponse(BaseModel):
+    """Latest persisted daily picks report."""
+
+    content: Optional[str] = Field(None, description="Markdown 报告正文")
+    date: Optional[str] = Field(None, description="报告日期 YYYY-MM-DD")
+    filename: Optional[str] = Field(None, description="文件名")
+
+
+class StockMemoryAccepted(BaseModel):
+    """Stock memory (track pool) background task accepted response."""
+
+    status: str = Field("accepted", description="提交状态")
+    message: str = Field(..., description="提示信息")
+    task_id: Optional[str] = Field(
+        None,
+        description="任务 ID（仅当任务实际提交时返回）",
+    )
+
+
+class StockMemoryLatestResponse(BaseModel):
+    """Latest persisted stock memory daily report."""
+
+    content: Optional[str] = Field(None, description="Markdown 报告正文")
+    date: Optional[str] = Field(None, description="报告日期 YYYY-MM-DD")
+    filename: Optional[str] = Field(None, description="文件名")
+
+
+class StockMemoryMissingDataItem(BaseModel):
+    """单条缺失数据说明（复盘可视化）。"""
+
+    key: str = Field(..., description="缺失项键")
+    label: str = Field(..., description="展示标签")
+    detail: str = Field(..., description="说明")
+
+
+class StockMemoryPoolSnapshot(BaseModel):
+    """跟踪池条目在复盘卡片中的摘要。"""
+
+    status: Optional[str] = Field(None, description="watch | holding | closed")
+    source: Optional[str] = Field(None, description="入池来源")
+    entry_reason: Optional[str] = Field(None, description="入池理由")
+    last_review_date: Optional[str] = Field(None, description="最近复盘日期")
+
+
+class StockMemoryDashboardItem(BaseModel):
+    """单只股票的复盘可视化卡片。"""
+
+    code: str = Field(..., description="股票代码")
+    name: Optional[str] = Field(None, description="股票名称")
+    pool: StockMemoryPoolSnapshot = Field(
+        default_factory=StockMemoryPoolSnapshot,
+        description="跟踪池摘要",
+    )
+    facts: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="机器事实（含 judgment_basis、missing_data、evaluation）",
+    )
+    report_excerpt: Optional[str] = Field(None, description="报告摘要片段")
+    review_status: str = Field(
+        "not_reviewed",
+        description="from_log | live | not_reviewed | error",
+    )
+
+
+class StockMemoryDashboardResponse(BaseModel):
+    """跟踪复盘可视化面板数据。"""
+
+    review_date: Optional[str] = Field(None, description="review_log 日期")
+    target_trade_date: Optional[str] = Field(None, description="面向的下一交易日")
+    band_pct: float = Field(1.5, description="中性波动带（%）")
+    judgment_rules: List[str] = Field(
+        default_factory=list,
+        description="全局判定规则说明",
+    )
+    summary: Dict[str, int] = Field(
+        default_factory=dict,
+        description="verdict 汇总计数",
+    )
+    pool_count: int = Field(0, description="活跃跟踪池数量")
+    items: List[StockMemoryDashboardItem] = Field(
+        default_factory=list,
+        description="逐股卡片",
+    )
+    has_review_log: bool = Field(False, description="是否存在 review_log")
+    live: bool = Field(False, description="是否实时拉取")
+
+
+class TrackPoolItem(BaseModel):
+    """Single entry in data/track_pool.json."""
+
+    code: str = Field(..., description="股票代码")
+    name: Optional[str] = Field(None, description="股票名称")
+    status: Optional[str] = Field(None, description="watch | holding | closed")
+    source: Optional[str] = Field(None, description="入池来源")
+    entered_date: Optional[str] = Field(None, description="入池日期")
+    cost_price: Optional[float] = Field(None, description="成本价")
+    target_price: Optional[float] = Field(None, description="目标价")
+    stop_loss_price: Optional[float] = Field(None, description="止损价")
+    entry_reason: Optional[str] = Field(None, description="入池理由（CRM 核心字段）")
+    expected_period: Optional[str] = Field(None, description="预期持有周期")
+    notes: Optional[str] = Field(None, description="备注")
+    last_review_date: Optional[str] = Field(None, description="最近复盘日期")
+
+
+class TrackPoolResponse(BaseModel):
+    """Track pool list for Web UI."""
+
+    items: List[TrackPoolItem] = Field(default_factory=list, description="跟踪池条目")
+    count: int = Field(0, description="条目数量")
+
+
+class TrackPoolAddRequest(BaseModel):
+    """手动或从选股加入跟踪池。"""
+
+    code: str = Field(..., description="股票代码")
+    name: str = Field("", description="股票名称")
+    entry_reason: str = Field(..., min_length=15, max_length=60, description="入池理由")
+    source: str = Field("daily_picks_manual", description="来源标识")
+    target_price: Optional[float] = Field(None, description="目标价")
+    stop_loss_price: Optional[float] = Field(None, description="止损价")
+    expected_period: Optional[str] = Field("短线3-8天", description="预期周期")
+
+
+class TrackPoolPatchRequest(BaseModel):
+    """更新跟踪池条目。"""
+
+    status: Optional[str] = Field(None, description="watch | holding | closed")
+    entry_reason: Optional[str] = Field(None, min_length=15, max_length=60)
+    target_price: Optional[float] = None
+    stop_loss_price: Optional[float] = None
+    expected_period: Optional[str] = None
+    notes: Optional[str] = None
+    cost_price: Optional[float] = None
+
+
+class TrackPoolAddResponse(BaseModel):
+    added: bool = Field(..., description="是否新增（已存在则为 false）")
+    message: str = Field(..., description="提示")
+
+
+class DailyPicksPickItem(BaseModel):
+    code: str
+    name: Optional[str] = None
+    signal_score: Optional[float] = None
+    composite_score: Optional[float] = None
+    inflow_5d: Optional[float] = None
+    track: Optional[str] = None
+
+
+class DailyPicksPicksResponse(BaseModel):
+    date: Optional[str] = None
+    winrate: List[DailyPicksPickItem] = Field(default_factory=list)
+    momentum: List[DailyPicksPickItem] = Field(default_factory=list)
 
 
 class AnalysisResultResponse(BaseModel):
@@ -254,6 +420,14 @@ class TaskStatus(BaseModel):
     market_review_report: Optional[str] = Field(
         None,
         description="大盘复盘任务返回的报告文本（仅大盘复盘任务）",
+    )
+    daily_picks_report: Optional[str] = Field(
+        None,
+        description="每日选股任务返回的报告文本（仅每日选股任务）",
+    )
+    stock_memory_report: Optional[str] = Field(
+        None,
+        description="跟踪池日复盘任务返回的报告文本（仅 stock_memory 任务）",
     )
     error: Optional[str] = Field(
         None, 

@@ -21,6 +21,7 @@ try:
     from api.v1.endpoints.analysis import (
         trigger_analysis,
         trigger_market_review,
+        trigger_daily_picks,
         _handle_sync_analysis,
         _build_analysis_report,
         _load_sync_fundamental_sources,
@@ -31,6 +32,7 @@ except Exception:  # pragma: no cover - optional dependency environments
     analysis_endpoint_module = None
     trigger_analysis = None
     trigger_market_review = None
+    trigger_daily_picks = None
     _handle_sync_analysis = None
     _build_analysis_report = None
     _load_sync_fundamental_sources = None
@@ -75,6 +77,49 @@ class AnalysisApiContractTestCase(unittest.TestCase):
         self.assertEqual(kwargs["stock_code"], "market_review")
         self.assertEqual(kwargs["stock_name"], "大盘复盘")
         self.assertEqual(kwargs["message"], "大盘复盘任务已提交")
+
+    def test_trigger_daily_picks_accepts_background_task(self) -> None:
+        if trigger_daily_picks is None or analysis_endpoint_module is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+        task_queue = MagicMock()
+        task_queue.submit_background_task.return_value = SimpleNamespace(task_id="picks-task-1")
+        config = SimpleNamespace()
+
+        with patch.object(
+            analysis_endpoint_module,
+            "_try_acquire_daily_picks_lock",
+            return_value=True,
+        ), patch.object(
+            analysis_endpoint_module,
+            "_release_daily_picks_lock",
+        ), patch("api.v1.endpoints.analysis.get_task_queue", return_value=task_queue):
+            response = trigger_daily_picks(config=config)
+
+        self.assertEqual(response.status, "accepted")
+        self.assertEqual(response.task_id, "picks-task-1")
+        task_queue.submit_background_task.assert_called_once()
+        args, kwargs = task_queue.submit_background_task.call_args
+        self.assertTrue(callable(args[0]))
+        self.assertEqual(kwargs["stock_code"], "daily_picks")
+        self.assertEqual(kwargs["stock_name"], "每日选股")
+
+    def test_trigger_daily_picks_rejects_duplicate_submission(self) -> None:
+        if trigger_daily_picks is None or analysis_endpoint_module is None:
+            self.skipTest("analysis endpoint helpers unavailable in this environment")
+
+        task_queue = MagicMock()
+        config = SimpleNamespace()
+
+        with patch.object(
+            analysis_endpoint_module,
+            "_try_acquire_daily_picks_lock",
+            return_value=False,
+        ), patch("api.v1.endpoints.analysis.get_task_queue", return_value=task_queue):
+            with self.assertRaises(Exception) as ctx:
+                trigger_daily_picks(config=config)
+
+        self.assertEqual(getattr(ctx.exception, "status_code", None), 409)
+        task_queue.submit_background_task.assert_not_called()
 
     def test_trigger_market_review_rejects_duplicate_submission(self) -> None:
         if trigger_market_review is None or analysis_endpoint_module is None:

@@ -18,12 +18,16 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 
 from api.v1.schemas.stocks import (
     ExtractFromImageResponse,
+    ExtractHoldingsFromImageResponse,
     ExtractItem,
+    HoldingExtractItem,
     KLineData,
     StockHistoryResponse,
     StockQuote,
 )
 from api.v1.schemas.common import ErrorResponse
+from src.services.holdings_image_extractor import extract_holdings_from_image
+from src.services.holdings_snapshot import save_holdings_snapshot
 from src.services.image_stock_extractor import (
     ALLOWED_MIME,
     MAX_SIZE_BYTES,
@@ -118,6 +122,95 @@ def extract_from_image(
         raise HTTPException(
             status_code=500,
             detail={"error": "internal_error", "message": "图片提取失败"},
+        )
+
+
+@router.post(
+    "/extract-holdings-from-image",
+    response_model=ExtractHoldingsFromImageResponse,
+    responses={
+        200: {"description": "提取的持仓（含成本/盈亏）"},
+        400: {"description": "图片无效", "model": ErrorResponse},
+        500: {"description": "服务器错误", "model": ErrorResponse},
+    },
+    summary="从持仓截图提取成本与盈亏",
+    description="上传券商持仓页截图，识别代码、成本、现价、当日盈亏并保存为 data/holdings_snapshot.json，供后续分析注入。",
+)
+def extract_holdings_from_image_endpoint(
+    file: Optional[UploadFile] = File(None, description="持仓截图"),
+    include_raw: bool = Query(False, description="是否返回原始 LLM 响应"),
+    persist: bool = Query(True, description="是否保存到 data/holdings_snapshot.json"),
+) -> ExtractHoldingsFromImageResponse:
+    if not file or not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "bad_request", "message": "未提供文件，请使用表单字段 file 上传图片"},
+        )
+
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in ALLOWED_MIME:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "unsupported_type",
+                "message": f"不支持的类型: {content_type}。允许: {ALLOWED_MIME_STR}",
+            },
+        )
+
+    try:
+        data = file.file.read(MAX_SIZE_BYTES)
+        if file.file.read(1):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "file_too_large",
+                    "message": f"图片超过 {MAX_SIZE_BYTES // (1024 * 1024)}MB 限制",
+                },
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("读取上传文件失败: %s", exc)
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "read_failed", "message": "读取上传文件失败"},
+        )
+
+    try:
+        snapshot, raw_text = extract_holdings_from_image(data, content_type)
+        path_str = ""
+        if persist:
+            saved = save_holdings_snapshot(snapshot)
+            path_str = str(saved)
+        items = [
+            HoldingExtractItem(
+                code=pos.code,
+                name=pos.name,
+                cost_price=pos.cost_price,
+                current_price=pos.current_price,
+                daily_pnl_pct=pos.daily_pnl_pct,
+                daily_pnl_amount=pos.daily_pnl_amount,
+                quantity=pos.quantity,
+                market_value=pos.market_value,
+                unrealized_pnl_pct=pos.unrealized_pnl_pct(),
+                confidence=pos.confidence,
+            )
+            for pos in snapshot.positions.values()
+        ]
+        return ExtractHoldingsFromImageResponse(
+            captured_at=snapshot.captured_at,
+            codes=snapshot.codes(),
+            items=items,
+            snapshot_path=path_str,
+            raw_text=raw_text if include_raw else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"error": "extract_failed", "message": str(exc)})
+    except Exception as exc:
+        logger.error("持仓截图提取失败: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": "持仓截图提取失败"},
         )
 
 

@@ -246,6 +246,21 @@ class PortfolioImportBrokerListResponse(BaseModel):
     brokers: List[PortfolioImportBrokerItem] = Field(default_factory=list)
 
 
+class PortfolioHoldingsSyncResponse(BaseModel):
+    ok: bool
+    message: str
+    account_id: Optional[int] = None
+    account_name: Optional[str] = None
+    trade_date: Optional[str] = None
+    position_count: int = 0
+    total_cost: Optional[float] = None
+    cash_deposit_added: bool = False
+    snapshot_refreshed: bool = False
+    inserted_count: int = 0
+    duplicate_count: int = 0
+    failed_count: int = 0
+
+
 class PortfolioFxRefreshResponse(BaseModel):
     as_of: str
     account_count: int

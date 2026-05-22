@@ -1449,6 +1449,96 @@ class AnalysisResult:
         return star_map.get(str(self.confidence_level or "").strip().lower(), "⭐⭐")
 
 
+def _format_trading_action_context_prompt(trading_ctx: Dict[str, Any]) -> str:
+    """大盘/板块/资金流/持仓风险 → Prompt 块（次日计划专用）。"""
+    market = trading_ctx.get("market_environment") or {}
+    sector = trading_ctx.get("sector_position") or {}
+    flow = trading_ctx.get("capital_flow") or {}
+    risk = trading_ctx.get("holdings_risk")
+
+    lines = [
+        "",
+        "### 大盘与板块环境（制定次日计划必用，优先级高于单票技术面）",
+    ]
+    if market.get("available"):
+        index_rows = []
+        for idx in market.get("indices") or []:
+            if isinstance(idx, dict):
+                index_rows.append(
+                    f"| {idx.get('name', '')} | {idx.get('change_pct', 'N/A')}% | "
+                    f"成交额约 {idx.get('amount_yi', 'N/A')} 亿 | 振幅 {idx.get('amplitude', 'N/A')}% |"
+                )
+        lines.extend([
+            f"| 大盘判定 | **{market.get('regime', 'N/A')}** |",
+            f"| 上涨/下跌家数 | {market.get('up_count', 'N/A')} / {market.get('down_count', 'N/A')} |",
+            f"| 涨停/跌停 | {market.get('limit_up_count', 'N/A')} / {market.get('limit_down_count', 'N/A')} |",
+            f"| 两市成交额(亿) | {market.get('total_amount_yi', 'N/A')} |",
+            f"| 全A涨跌中位数 | {market.get('median_change_pct', 'N/A')}% |",
+            f"| 主板涨跌中位数 | {market.get('main_board_median_change_pct', 'N/A')}% |",
+            "",
+            "| 指数 | 涨跌幅 | 成交额 | 振幅 |",
+            "|------|--------|--------|------|",
+            *index_rows,
+            "",
+            f"> {market.get('note', '')}",
+        ])
+        top_s = market.get("top_sectors") or []
+        bot_s = market.get("bottom_sectors") or []
+        if top_s or bot_s:
+            lines.append("**市场板块涨跌（东财）：**")
+            if top_s:
+                lines.append(
+                    "领涨: "
+                    + "、".join(
+                        f"{s.get('name')}({s.get('change_pct', s.get('pct_chg', ''))}%)"
+                        for s in top_s[:5]
+                        if isinstance(s, dict)
+                    )
+                )
+            if bot_s:
+                lines.append(
+                    "领跌: "
+                    + "、".join(
+                        f"{s.get('name')}({s.get('change_pct', s.get('pct_chg', ''))}%)"
+                        for s in bot_s[:5]
+                        if isinstance(s, dict)
+                    )
+                )
+    else:
+        lines.append("> 大盘数据暂不可用，请结合新闻与个股资金流判断，但仍须给出具体止损/止盈价位。")
+
+    boards = sector.get("board_signals") or []
+    if boards:
+        lines.extend(["", "### 个股所属板块强度", "| 板块 | 强度 | 参考 |", "|------|------|------|"])
+        for b in boards[:6]:
+            if isinstance(b, dict):
+                lines.append(
+                    f"| {b.get('name', '')} | {b.get('strength', '')} | {b.get('flow_or_change', 'N/A')} |"
+                )
+
+    lines.extend([
+        "",
+        "### 个股主力资金（近1/5/10日，制定计划必参考）",
+        "| 指标 | 数值 | 解读 |",
+        "|------|------|------|",
+        f"| 当日主力净流入 | {flow.get('main_net_inflow', 'N/A')} | {flow.get('flow_trend_label', 'N/A')} |",
+        f"| 5日累计净流入 | {flow.get('inflow_5d', 'N/A')} | 持续性与方向 |",
+        f"| 10日累计净流入 | {flow.get('inflow_10d', 'N/A')} | 中期资金态度 |",
+        "",
+        "> 主力持续流出 + 大盘偏弱时，次日计划应偏减仓/止损；持续流入 + 大盘偏强方可考虑回踩加仓。",
+    ])
+
+    if isinstance(risk, dict):
+        lines.extend([
+            "",
+            "### 持仓成本风控（硬约束）",
+            f"| 浮盈浮亏% | **{risk.get('unrealized_pnl_pct', 'N/A')}%** |",
+            f"| 深套触发(≤-8%) | {'是' if risk.get('deep_loss_triggered') else '否'} |",
+            f"| 止盈触发(≥+6%) | {'是' if risk.get('take_profit_triggered') else '否'} |",
+        ])
+    return "\n".join(lines) + "\n"
+
+
 class GeminiAnalyzer:
     """
     Gemini AI 分析器
@@ -1496,7 +1586,8 @@ class GeminiAnalyzer:
             "time_sensitivity": "立即行动/今日内/本周内/不急",
             "position_advice": {
                 "no_position": "空仓者建议：具体操作指引",
-                "has_position": "持仓者建议：具体操作指引"
+                "has_position": "持仓者建议：结合成本与浮盈亏，给出下一交易日可执行步骤",
+                "next_day_action": "明天主操作：减仓30%\\n具体执行价位：止损价 XX 元（浮亏 -Y%），止盈/减仓价 XX 元（浮盈 +Z%）\\n操作理由：大盘偏弱 + 板块流出 + 个股资金流出 + 持仓深套"
             }
         },
 
@@ -1654,7 +1745,8 @@ class GeminiAnalyzer:
             "time_sensitivity": "立即行动/今日内/本周内/不急",
             "position_advice": {
                 "no_position": "空仓者建议：具体操作指引",
-                "has_position": "持仓者建议：具体操作指引"
+                "has_position": "持仓者建议：结合成本与浮盈亏，给出下一交易日可执行步骤",
+                "next_day_action": "明天主操作：减仓30%\\n具体执行价位：止损价 XX 元（浮亏 -Y%），止盈/减仓价 XX 元（浮盈 +Z%）\\n操作理由：大盘偏弱 + 板块流出 + 个股资金流出 + 持仓深套"
             }
         },
 
@@ -2614,6 +2706,13 @@ class GeminiAnalyzer:
 
             persist_llm_usage(llm_usage, model_used, call_type="analysis", stock_code=code)
 
+            try:
+                from src.services.action_plan_context import strengthen_next_day_action
+
+                result = strengthen_next_day_action(result, context)
+            except Exception as exc:
+                logger.debug("[次日计划] 兜底强化失败: %s", exc)
+
             logger.info(f"[LLM解析] {name}({code}) 分析完成: {result.trend_prediction}, 评分 {result.sentiment_score}")
 
             return result
@@ -2761,6 +2860,66 @@ class GeminiAnalyzer:
 > 若上述字段为 N/A 或缺失，请明确写“数据缺失，无法判断”，禁止编造。
 """
 
+        intraday_session = context.get("intraday_session") if isinstance(context, dict) else None
+        if isinstance(intraday_session, dict) and intraday_session:
+            prompt += f"""
+### 该股今日行情（官方日线/实时，分析盘中波动必用）
+| 指标 | 数值 |
+|------|------|
+| 开盘 | {intraday_session.get('open', 'N/A')} |
+| 最高 | {intraday_session.get('high', 'N/A')} |
+| 最低 | {intraday_session.get('low', 'N/A')} |
+| 收盘 | {intraday_session.get('close', 'N/A')} |
+| 昨收 | {intraday_session.get('prev_close', 'N/A')} |
+| **收盘相对昨收涨跌** | {intraday_session.get('close_change_pct', 'N/A')}% |
+| 振幅 | {intraday_session.get('amplitude_pct', 'N/A')}% |
+| 盘中结构 | {intraday_session.get('intraday_pattern', 'N/A')} |
+| 收盘距日内高点 | {intraday_session.get('drawdown_from_high_pct', 'N/A')}% |
+| 量比 | {intraday_session.get('volume_ratio', 'N/A')} |
+
+> {intraday_session.get('note', '')}
+"""
+
+        trading_ctx = context.get("trading_action_context") if isinstance(context, dict) else None
+        if isinstance(trading_ctx, dict):
+            prompt += _format_trading_action_context_prompt(trading_ctx)
+
+        user_holdings = context.get("user_holdings") if isinstance(context, dict) else None
+        if isinstance(user_holdings, dict) and user_holdings:
+            risk = (trading_ctx or {}).get("holdings_risk") if isinstance(trading_ctx, dict) else {}
+            mandatory = risk.get("mandatory_rules") if isinstance(risk, dict) else []
+            rules_text = "\n".join(f"- {r}" for r in mandatory) if mandatory else "- 按浮盈浮亏与大盘环境给出明确价位"
+            prompt += f"""
+### 用户真实持仓（券商截图，成本风控优先）
+| 指标 | 数值 |
+|------|------|
+| 成本价 | {user_holdings.get('cost_price', 'N/A')} 元 |
+| 现价（截图时点） | {user_holdings.get('current_price', 'N/A')} 元 |
+| **持仓浮盈浮亏（相对成本，核心）** | **{user_holdings.get('unrealized_pnl_pct', risk.get('unrealized_pnl_pct') if isinstance(risk, dict) else 'N/A')}%** |
+| 成本止损参考价 | {risk.get('cost_based_stop_price', 'N/A') if isinstance(risk, dict) else 'N/A'} 元 |
+| 成本止盈参考价 | {risk.get('cost_based_take_price', 'N/A') if isinstance(risk, dict) else 'N/A'} 元 |
+| 截图「当日盈亏%」 | {user_holdings.get('daily_pnl_pct', 'N/A')}% |
+| 持仓股数 | {user_holdings.get('quantity', 'N/A')} |
+| 市值 | {user_holdings.get('market_value', 'N/A')} |
+
+**【强制要求】次日操作计划（`position_advice.next_day_action`）必须严格按以下三行格式输出：**
+
+明天主操作：【明确行动，如：部分止盈30% / 减仓30% / 止损出局 / 回踩加仓10% / 持有不动】
+具体执行价位：止损价 XX 元（或浮亏 -Y%），止盈/减仓价 XX 元（或浮盈 +Z%）
+操作理由：大盘XXX + 板块XXX + 个股资金流XXX + 持仓成本XXX
+
+**硬性规则（必须遵守）：**
+{rules_text}
+- 浮亏超过 8% 必须出现「减仓」或「止损」字样，禁止只写观察
+- 浮盈超过 6% 必须考虑止盈或移动止损，并给出价格或比例
+- 必须结合上方「大盘环境」「板块强度」「主力资金流向」
+- 禁止只输出「持有观察」四个字；必须有明确行动 + 价格 + 比例（如 30%）
+- `sniper_points` 的止损/止盈价须与 `next_day_action` 中的价位一致或说明取舍
+
+> 用户**已持仓**。`position_advice.no_position` 写「不适用：用户已持仓」。
+> 若盘中冲高回落且收盘距高点回撤大，禁止追高加仓。
+"""
+
         capital_flow_block = (
             fundamental_context.get("capital_flow", {})
             if isinstance(fundamental_context, dict)
@@ -2811,7 +2970,7 @@ class GeminiAnalyzer:
 | 资金流入靠前板块 | {top_sector_text} | 板块资金共振参考 |
 | 资金流出靠前板块 | {bottom_sector_text} | 板块风险参考 |
 
-> 资金流向只能作为价格位置的过滤器：接近压力且主力流出时不得追买；接近支撑且未放量跌破时，优先判断为持有观察、震荡或洗盘观察。
+> 资金流向须写入 `next_day_action` 的操作理由；持续流出时优先减仓/止损，不得仅写「观察」。
 """
 
         # 添加筹码分布数据
@@ -3124,6 +3283,14 @@ class GeminiAnalyzer:
                 "volume_ratio": realtime.get('volume_ratio', 'N/A'),
                 "turnover_rate": self._format_percent(realtime.get('turnover_rate')),
                 "source": getattr(realtime.get('source'), 'value', realtime.get('source', 'N/A')),
+            })
+
+        session = context.get("intraday_session")
+        if isinstance(session, dict):
+            snapshot.update({
+                "intraday_pattern": session.get("intraday_pattern"),
+                "drawdown_from_high_pct": self._format_percent(session.get("drawdown_from_high_pct")),
+                "close_change_pct": self._format_percent(session.get("close_change_pct")),
             })
 
         return snapshot

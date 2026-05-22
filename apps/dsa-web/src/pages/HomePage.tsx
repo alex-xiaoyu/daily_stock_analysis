@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Check, SlidersHorizontal } from 'lucide-react';
+import { BarChart3, Check, Plus, SlidersHorizontal } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
 import { analysisApi } from '../api/analysis';
@@ -11,7 +11,14 @@ import { DashboardStateBlock } from '../components/dashboard';
 import { StockAutocomplete } from '../components/StockAutocomplete';
 import { HistoryList } from '../components/history';
 import { ReportMarkdown, ReportSummary } from '../components/report';
+import { AddToTrackPoolDialog } from '../components/trackPool/AddToTrackPoolDialog';
 import { TaskPanel } from '../components/tasks';
+import {
+  buildAnalysisEntryReason,
+  buildHistoryEntryReason,
+  uniqueTrackPoolHistoryItems,
+} from '../utils/trackPoolReason';
+import type { TrackPoolDialogTarget } from '../types/analysis';
 import { useDashboardLifecycle, useHomeDashboardState } from '../hooks';
 import type { SetupStatusResponse } from '../types/systemConfig';
 import { getReportText, normalizeReportLanguage } from '../utils/reportLanguage';
@@ -26,6 +33,9 @@ const HomePage: React.FC = () => {
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [showDeleteAllConfirm, setShowDeleteAllConfirm] = useState(false);
+  const [showAddAllTrackPoolConfirm, setShowAddAllTrackPoolConfirm] = useState(false);
+  const [isAddingAllToTrackPool, setIsAddingAllToTrackPool] = useState(false);
   const [isSubmittingMarketReview, setIsSubmittingMarketReview] = useState(false);
   const [marketReviewNotice, setMarketReviewNotice] = useState<MarketReviewNotice>(null);
   const [marketReviewError, setMarketReviewError] = useState<ParsedApiError | null>(null);
@@ -64,6 +74,15 @@ const HomePage: React.FC = () => {
 
   useEffect(() => stopMarketReviewPolling, [stopMarketReviewPolling]);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
+  const [trackPoolCodes, setTrackPoolCodes] = useState<Set<string>>(new Set());
+  const [trackPoolDialogTarget, setTrackPoolDialogTarget] = useState<TrackPoolDialogTarget | null>(null);
+  const [trackPoolDefaultReason, setTrackPoolDefaultReason] = useState('');
+  const [isAddingToTrackPool, setIsAddingToTrackPool] = useState(false);
+  const [trackPoolNotice, setTrackPoolNotice] = useState<{
+    variant: 'success' | 'warning' | 'danger';
+    title: string;
+    message: string;
+  } | null>(null);
 
   const {
     query,
@@ -89,6 +108,7 @@ const HomePage: React.FC = () => {
     selectHistoryItem,
     toggleHistorySelection,
     toggleSelectAllVisible,
+    deleteAllVisibleHistory,
     deleteSelectedHistory,
     submitAnalysis,
     notify,
@@ -103,8 +123,21 @@ const HomePage: React.FC = () => {
   } = useHomeDashboardState();
 
   useEffect(() => {
-    document.title = '每日选股分析 - DSA';
+    document.title = '个股分析 - DSA';
   }, []);
+
+  const refreshTrackPoolCodes = useCallback(async () => {
+    try {
+      const pool = await analysisApi.getTrackPool();
+      setTrackPoolCodes(new Set((pool.items ?? []).map((item) => item.code)));
+    } catch {
+      setTrackPoolCodes(new Set());
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTrackPoolCodes();
+  }, [refreshTrackPoolCodes]);
 
   useEffect(() => {
     let active = true;
@@ -500,6 +533,122 @@ const HomePage: React.FC = () => {
     setShowDeleteConfirm(false);
   }, [deleteSelectedHistory]);
 
+  const handleDeleteAllVisibleHistory = useCallback(() => {
+    void deleteAllVisibleHistory();
+    setShowDeleteAllConfirm(false);
+  }, [deleteAllVisibleHistory]);
+
+  const trackPoolCandidates = useMemo(
+    () => uniqueTrackPoolHistoryItems(historyItems).filter(
+      (item) => !trackPoolCodes.has(item.stockCode),
+    ),
+    [historyItems, trackPoolCodes],
+  );
+
+  const handleConfirmAddAllToTrackPool = useCallback(async () => {
+    setShowAddAllTrackPoolConfirm(false);
+    if (trackPoolCandidates.length === 0) {
+      return;
+    }
+    setIsAddingAllToTrackPool(true);
+    let added = 0;
+    let skipped = 0;
+    let failed = 0;
+    try {
+      for (const item of trackPoolCandidates) {
+        try {
+          const res = await analysisApi.addTrackPoolFromPick({
+            code: item.stockCode,
+            name: item.stockName ?? item.stockCode,
+            entryReason: buildHistoryEntryReason(item),
+            source: 'home_analysis_manual',
+          });
+          if (res.added) {
+            added += 1;
+          } else {
+            skipped += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+      await refreshTrackPoolCodes();
+      const parts = [`新加入 ${added} 只`];
+      if (skipped > 0) {
+        parts.push(`已在池中 ${skipped} 只`);
+      }
+      if (failed > 0) {
+        parts.push(`失败 ${failed} 只`);
+      }
+      setTrackPoolNotice({
+        variant: failed > 0 ? 'warning' : 'success',
+        title: '批量加入跟踪池',
+        message: parts.join('，'),
+      });
+    } catch (err: unknown) {
+      const parsed = getParsedApiError(err);
+      setTrackPoolNotice({
+        variant: 'danger',
+        title: parsed.title,
+        message: parsed.message,
+      });
+    } finally {
+      setIsAddingAllToTrackPool(false);
+    }
+  }, [trackPoolCandidates, refreshTrackPoolCodes]);
+
+  const handleOpenAddToTrackPool = useCallback(() => {
+    if (!selectedReport) {
+      return;
+    }
+    const { meta, summary } = selectedReport;
+    setTrackPoolDialogTarget({
+      code: meta.stockCode,
+      name: meta.stockName || meta.stockCode,
+    });
+    setTrackPoolDefaultReason(
+      buildAnalysisEntryReason(meta.stockCode, meta.stockName || meta.stockCode, summary),
+    );
+  }, [selectedReport]);
+
+  const handleConfirmAddToTrackPool = useCallback(
+    async (entryReason: string) => {
+      if (!trackPoolDialogTarget) {
+        return;
+      }
+      setIsAddingToTrackPool(true);
+      try {
+        const res = await analysisApi.addTrackPoolFromPick({
+          code: trackPoolDialogTarget.code,
+          name: trackPoolDialogTarget.name ?? trackPoolDialogTarget.code,
+          entryReason,
+          source: 'home_analysis_manual',
+        });
+        setTrackPoolDialogTarget(null);
+        await refreshTrackPoolCodes();
+        setTrackPoolNotice({
+          variant: res.added ? 'success' : 'warning',
+          title: res.added ? '已加入跟踪池' : '已在跟踪池',
+          message: res.message,
+        });
+      } catch (err: unknown) {
+        const parsed = getParsedApiError(err);
+        setTrackPoolNotice({
+          variant: 'danger',
+          title: parsed.title,
+          message: parsed.message,
+        });
+      } finally {
+        setIsAddingToTrackPool(false);
+      }
+    },
+    [trackPoolDialogTarget, refreshTrackPoolCodes],
+  );
+
+  const isReportInTrackPool = selectedReport
+    ? trackPoolCodes.has(selectedReport.meta.stockCode)
+    : false;
+
   const sidebarContent = useMemo(
     () => (
       <div className="flex min-h-0 h-full flex-col gap-3 overflow-hidden">
@@ -516,7 +665,10 @@ const HomePage: React.FC = () => {
           onLoadMore={() => void loadMoreHistory()}
           onToggleItemSelection={toggleHistorySelection}
           onToggleSelectAll={toggleSelectAllVisible}
-          onDeleteSelected={() => setShowDeleteConfirm(true)}
+          onDeleteAllVisible={() => setShowDeleteAllConfirm(true)}
+          onAddAllVisibleToTrackPool={() => setShowAddAllTrackPoolConfirm(true)}
+          addAllToTrackPoolCount={trackPoolCandidates.length}
+          isAddingAllToTrackPool={isAddingAllToTrackPool}
           className="flex-1 overflow-hidden"
         />
       </div>
@@ -534,6 +686,8 @@ const HomePage: React.FC = () => {
       selectedReport?.meta.id,
       toggleHistorySelection,
       toggleSelectAllVisible,
+      trackPoolCandidates.length,
+      isAddingAllToTrackPool,
     ],
   );
 
@@ -822,7 +976,30 @@ const HomePage: React.FC = () => {
                     </svg>
                     {reportText.fullReport}
                   </Button>
+                  {!isMarketReviewHistoryReport ? (
+                    isReportInTrackPool ? (
+                      <span className="text-xs text-secondary-text">已在跟踪池</span>
+                    ) : (
+                      <Button
+                        variant="home-action-ai"
+                        size="sm"
+                        disabled={!selectedReport.meta.stockCode || isAddingToTrackPool}
+                        onClick={handleOpenAddToTrackPool}
+                      >
+                        <Plus className="h-4 w-4" aria-hidden="true" />
+                        加入跟踪池
+                      </Button>
+                    )
+                  ) : null}
                 </div>
+                {trackPoolNotice ? (
+                  <InlineAlert
+                    variant={trackPoolNotice.variant}
+                    title={trackPoolNotice.title}
+                    message={trackPoolNotice.message}
+                    className="rounded-xl px-3 py-2 text-xs shadow-none"
+                  />
+                ) : null}
                 <ReportSummary data={selectedReport} isHistory />
               </div>
             ) : (
@@ -853,6 +1030,16 @@ const HomePage: React.FC = () => {
         />
       ) : null}
 
+      <AddToTrackPoolDialog
+        isOpen={trackPoolDialogTarget !== null}
+        pick={trackPoolDialogTarget}
+        trackLabel="首页个股分析"
+        defaultReason={trackPoolDefaultReason}
+        isSubmitting={isAddingToTrackPool}
+        onConfirm={(reason) => void handleConfirmAddToTrackPool(reason)}
+        onCancel={() => setTrackPoolDialogTarget(null)}
+      />
+
       <ConfirmDialog
         isOpen={showDeleteConfirm}
         title="删除历史记录"
@@ -866,6 +1053,35 @@ const HomePage: React.FC = () => {
         isDanger={true}
         onConfirm={handleDeleteSelectedHistory}
         onCancel={() => setShowDeleteConfirm(false)}
+      />
+
+      <ConfirmDialog
+        isOpen={showDeleteAllConfirm}
+        title="删除全部历史"
+        message={
+          historyItems.length > 0
+            ? `确认删除当前已加载的 ${historyItems.length} 条历史记录吗？删除后将不可恢复。`
+            : '当前没有可删除的历史记录。'
+        }
+        confirmText={isDeletingHistory ? '删除中...' : '确认删除全部'}
+        cancelText="取消"
+        isDanger
+        onConfirm={handleDeleteAllVisibleHistory}
+        onCancel={() => setShowDeleteAllConfirm(false)}
+      />
+
+      <ConfirmDialog
+        isOpen={showAddAllTrackPoolConfirm}
+        title="批量加入跟踪池"
+        message={
+          trackPoolCandidates.length > 0
+            ? `将把 ${trackPoolCandidates.length} 只股票加入跟踪池（已去重，已排除大盘复盘；已在池中的不会重复加入）。入池理由将按历史摘要自动生成。`
+            : '当前列表中的股票均已在跟踪池，或没有可入池的个股记录。'
+        }
+        confirmText={isAddingAllToTrackPool ? '加入中...' : '确认加入'}
+        cancelText="取消"
+        onConfirm={() => void handleConfirmAddAllToTrackPool()}
+        onCancel={() => setShowAddAllTrackPoolConfirm(false)}
       />
     </div>
   );

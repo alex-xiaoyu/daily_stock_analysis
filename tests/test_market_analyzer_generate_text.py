@@ -1240,6 +1240,32 @@ Sector text.
         assert "URL: https://example.com/redirect?" in prompt
         assert ("x" * 220) not in prompt
 
+    def test_market_light_snapshot_penalizes_stale_positive_growth_indices(self):
+        from src.market_analyzer import MarketIndex, MarketOverview
+
+        ma = self._make_market_analyzer_with_mock_generate_text(return_value="review")
+        overview = MarketOverview(
+            date="2026-05-20",
+            indices=[
+                MarketIndex(code="000001", name="上证指数", current=4077, change_pct=-0.18),
+                MarketIndex(code="399001", name="深证成指", current=10000, change_pct=0.05),
+                MarketIndex(code="000688", name="科创50", current=1764, change_pct=3.2),
+            ],
+            up_count=695,
+            down_count=4773,
+            limit_up_count=37,
+            limit_down_count=69,
+            total_amount=35000.0,
+            median_change_pct=-3.07,
+            main_board_median_change_pct=-2.68,
+        )
+
+        snapshot = ma.build_market_light_snapshot(overview)
+
+        assert snapshot["status"] == "red"
+        assert snapshot["score"] < 40
+        assert snapshot["temperature_label"] in ("偏弱", "震荡")
+
     def test_market_light_snapshot_marks_defensive_market_red(self):
         from src.market_analyzer import MarketIndex, MarketOverview
 

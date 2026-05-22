@@ -219,6 +219,8 @@ const PortfolioPage: React.FC = () => {
   const [csvParseResult, setCsvParseResult] = useState<PortfolioImportParseResponse | null>(null);
   const [csvCommitResult, setCsvCommitResult] = useState<PortfolioImportCommitResponse | null>(null);
   const [brokerLoadWarning, setBrokerLoadWarning] = useState<string | null>(null);
+  const [holdingsSyncNotice, setHoldingsSyncNotice] = useState<string | null>(null);
+  const holdingsSyncAttemptedRef = useRef(false);
 
   const [eventType, setEventType] = useState<EventType>('trade');
   const [eventDateFrom, setEventDateFrom] = useState('');
@@ -420,10 +422,36 @@ const PortfolioPage: React.FC = () => {
     await Promise.all([loadSnapshotAndRisk(), loadEventsPage(page)]);
   }, [eventPage, loadEventsPage, loadSnapshotAndRisk]);
 
+  const syncHoldingsSnapshot = useCallback(async (accountId?: number) => {
+    try {
+      const result = await portfolioApi.syncHoldingsFromSnapshot(accountId);
+      if (result.ok) {
+        setHoldingsSyncNotice(result.message);
+        await loadAccounts();
+        await refreshPortfolioData(1);
+      } else if (result.message) {
+        setHoldingsSyncNotice(result.message);
+      }
+    } catch (err) {
+      const parsed = getParsedApiError(err);
+      if (parsed.status !== 404) {
+        setHoldingsSyncNotice(parsed.message);
+      }
+    }
+  }, [loadAccounts, refreshPortfolioData]);
+
   useEffect(() => {
     void loadAccounts();
     void loadBrokers();
   }, [loadAccounts, loadBrokers]);
+
+  useEffect(() => {
+    if (holdingsSyncAttemptedRef.current) {
+      return;
+    }
+    holdingsSyncAttemptedRef.current = true;
+    void syncHoldingsSnapshot();
+  }, [syncHoldingsSnapshot]);
 
   useEffect(() => {
     void loadSnapshotAndRisk();
@@ -866,6 +894,13 @@ const PortfolioPage: React.FC = () => {
           variant="warning"
           title="操作提示"
           message={writeWarning}
+        />
+      ) : null}
+      {holdingsSyncNotice ? (
+        <InlineAlert
+          variant="info"
+          title="持仓快照同步"
+          message={holdingsSyncNotice}
         />
       ) : null}
 

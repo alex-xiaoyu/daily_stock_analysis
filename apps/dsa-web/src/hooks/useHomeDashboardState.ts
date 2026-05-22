@@ -34,6 +34,7 @@ export function useHomeDashboardState() {
       selectHistoryItem: state.selectHistoryItem,
       toggleHistorySelection: state.toggleHistorySelection,
       toggleSelectAllVisible: state.toggleSelectAllVisible,
+      deleteAllVisibleHistory: state.deleteAllVisibleHistory,
       deleteSelectedHistory: state.deleteSelectedHistory,
       submitAnalysis: state.submitAnalysis,
       syncTaskCreated: state.syncTaskCreated,

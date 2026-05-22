@@ -7,6 +7,7 @@ import type {
 import { Badge, Card, ScoreGauge } from '../common';
 import { formatDateTime } from '../../utils/format';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
+import { resolveNextDayAction } from '../../utils/extractNextDayAction';
 
 interface ReportOverviewProps {
   meta: ReportMeta;
@@ -80,6 +81,8 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
 }) => {
   const reportLanguage = normalizeReportLanguage(meta.reportLanguage);
   const text = getReportText(reportLanguage);
+  const nextDayActionText =
+    resolveNextDayAction(summary.nextDayAction, details?.rawResult) || text.noNextDayAction;
   const relatedBoards = (Array.isArray(details?.belongBoards) ? details.belongBoards : [])
     .filter((board) => normalizeBoardName(board?.name).length > 0)
     .slice(0, 3);
@@ -218,6 +221,30 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
               </div>
             </Card>
           </div>
+
+          <Card
+            variant="bordered"
+            padding="sm"
+            hoverable
+            className="home-panel-card home-insight-card"
+            style={{ ['--home-insight-tone' as string]: 'var(--home-strategy-secondary)' }}
+          >
+            <div className="flex items-start gap-3">
+              <div className="home-insight-icon w-8 h-8 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
+                <svg className="w-4 h-4 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                </svg>
+              </div>
+              <div className="space-y-1.5 min-w-0 flex-1">
+                <h4 className="home-insight-title text-[11px] font-medium uppercase tracking-[0.16em]">
+                  {text.nextDayAction}
+                </h4>
+                <p className="home-insight-body text-sm leading-6 whitespace-pre-wrap">
+                  {nextDayActionText}
+                </p>
+              </div>
+            </div>
+          </Card>
 
           {relatedBoards.length > 0 && (
             <Card variant="bordered" padding="sm" className="home-panel-card text-left">

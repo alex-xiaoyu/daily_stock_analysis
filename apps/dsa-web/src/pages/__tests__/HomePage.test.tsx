@@ -416,13 +416,13 @@ describe('HomePage', () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: '删除' }));
+    fireEvent.click(await screen.findByRole('button', { name: '删除全部' }));
 
     expect(
-      await screen.findByText('确认删除这条历史记录吗？删除后将不可恢复。'),
+      await screen.findByText('确认删除当前已加载的 1 条历史记录吗？删除后将不可恢复。'),
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认删除全部' }));
 
     await waitFor(() => {
       expect(historyApi.deleteRecords).toHaveBeenCalledWith([1]);

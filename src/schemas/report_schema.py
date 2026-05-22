@@ -19,6 +19,7 @@ class PositionAdvice(BaseModel):
 
     no_position: Optional[str] = None
     has_position: Optional[str] = None
+    next_day_action: Optional[str] = None
 
 
 class CoreConclusion(BaseModel):

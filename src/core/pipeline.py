@@ -131,6 +131,21 @@ class StockAnalysisPipeline:
             logger.warning("搜索服务初始化失败，将以无搜索模式运行: %s", exc, exc_info=True)
             self.search_service = None
         
+        self._holdings_snapshot = None
+        self._market_env_cache: Optional[Dict[str, Any]] = None
+        try:
+            from src.services.holdings_snapshot import load_holdings_snapshot
+
+            self._holdings_snapshot = load_holdings_snapshot()
+            if self._holdings_snapshot:
+                logger.info(
+                    "已加载用户持仓快照 %s 只（%s）",
+                    len(self._holdings_snapshot.positions),
+                    self._holdings_snapshot.captured_at or "unknown",
+                )
+        except Exception as exc:
+            logger.warning("加载持仓快照失败，将不注入成本/盈亏: %s", exc)
+
         logger.info(f"调度器初始化完成，最大并发数: {self.max_workers}")
         logger.info("已启用技术分析引擎（均线/趋势/量价指标）")
         # 打印实时行情/筹码配置状态
@@ -396,6 +411,7 @@ class StockAnalysisPipeline:
 
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
             news_context = None
+            total_results = 0
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
             if self.search_service is not None and self.search_service.is_available:
                 logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
@@ -433,6 +449,53 @@ class StockAnalysisPipeline:
                         logger.warning(f"{stock_name}({code}) 保存新闻情报失败: {e}")
             else:
                 logger.info(f"{stock_name}({code}) 搜索服务不可用，跳过情报搜索")
+
+            if total_results == 0:
+                from src.services.akshare_news_fallback import (
+                    build_akshare_intel_context,
+                    build_akshare_search_response,
+                    is_ashare_stock_code,
+                    persist_akshare_news_intel,
+                )
+
+                if is_ashare_stock_code(code):
+                    fallback_response = build_akshare_search_response(code, stock_name)
+                    fallback_ctx = build_akshare_intel_context(
+                        code,
+                        stock_name,
+                        response=fallback_response,
+                    )
+                    if fallback_ctx:
+                        news_context = fallback_ctx
+                        logger.info(
+                            "%s(%s) 在线搜索无结果，已使用 AkShare 东财新闻兜底",
+                            stock_name,
+                            code,
+                        )
+                        try:
+                            query_context = self._build_query_context(query_id=query_id)
+                            saved = persist_akshare_news_intel(
+                                self.db,
+                                code=code,
+                                name=stock_name,
+                                stock_name=stock_name,
+                                query_context=query_context,
+                                response=fallback_response,
+                            )
+                            if saved:
+                                logger.info(
+                                    "%s(%s) AkShare 新闻已入库 %s 条（供 Web 资讯展示）",
+                                    stock_name,
+                                    code,
+                                    saved,
+                                )
+                        except Exception as e:
+                            logger.warning(
+                                "%s(%s) AkShare 新闻入库失败: %s",
+                                stock_name,
+                                code,
+                                e,
+                            )
 
             # Step 4.5: Social sentiment intelligence (US stocks only)
             if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
@@ -695,6 +758,45 @@ class StockAnalysisPipeline:
             context.get('code', ''), enhanced.get('stock_name', stock_name)
         )
 
+        snapshot = getattr(self, "_holdings_snapshot", None)
+        if snapshot is not None:
+            code_key = normalize_stock_code(enhanced.get("code") or context.get("code") or "")
+            holding = snapshot.get(code_key) if code_key else None
+            if holding is not None:
+                enhanced["user_holdings"] = holding.to_context_dict()
+
+        try:
+            from src.services.intraday_context import build_intraday_session_context
+
+            realtime_ctx = enhanced.get("realtime")
+            if realtime_ctx is not None and hasattr(realtime_ctx, "to_dict"):
+                realtime_ctx = realtime_ctx.to_dict()
+            session_ctx = build_intraday_session_context(
+                enhanced.get("today"),
+                enhanced.get("yesterday"),
+                realtime=realtime_ctx if isinstance(realtime_ctx, dict) else None,
+            )
+            if session_ctx:
+                enhanced["intraday_session"] = session_ctx
+        except Exception as exc:
+            logger.debug("[Pipeline] 构建 intraday_session 失败: %s", exc)
+
+        try:
+            from src.services.action_plan_context import build_trading_action_context
+
+            user_h = enhanced.get("user_holdings")
+            enhanced["trading_action_context"] = build_trading_action_context(
+                market_environment=self._get_market_environment_for_action_plan(),
+                fundamental_context=fundamental_context
+                if isinstance(fundamental_context, dict)
+                else enhanced.get("fundamental_context"),
+                user_holdings=user_h if isinstance(user_h, dict) else None,
+                trend_analysis=enhanced.get("trend_analysis"),
+                intraday_session=enhanced.get("intraday_session"),
+            )
+        except Exception as exc:
+            logger.debug("[Pipeline] 构建 trading_action_context 失败: %s", exc)
+
         # P0: append unified fundamental block; keep as additional context only
         enhanced["fundamental_context"] = (
             fundamental_context
@@ -706,6 +808,27 @@ class StockAnalysisPipeline:
         )
 
         return enhanced
+
+    def _get_market_environment_for_action_plan(self) -> Dict[str, Any]:
+        """本轮分析共享的大盘环境摘要（懒加载，避免每只股票重复拉指数）。"""
+        if self._market_env_cache is not None:
+            return self._market_env_cache
+        try:
+            from src.market_analyzer import MarketAnalyzer
+            from src.services.action_plan_context import summarize_market_overview
+
+            overview = MarketAnalyzer(search_service=None, analyzer=None, region="cn").get_market_overview()
+            self._market_env_cache = summarize_market_overview(overview)
+            logger.info(
+                "[次日计划] 大盘环境: %s (涨跌 %s/%s)",
+                self._market_env_cache.get("regime"),
+                self._market_env_cache.get("up_count"),
+                self._market_env_cache.get("down_count"),
+            )
+        except Exception as exc:
+            logger.warning("[次日计划] 大盘环境摘要失败: %s", exc)
+            self._market_env_cache = {"available": False}
+        return self._market_env_cache
 
     def _attach_belong_boards_to_fundamental_context(
         self,
@@ -894,8 +1017,8 @@ class StockAnalysisPipeline:
                         stock_name=resolved_stock_name,
                         max_results=5
                     )
+                    query_context = self._build_query_context(query_id=query_id)
                     if news_response.success and news_response.results:
-                        query_context = self._build_query_context(query_id=query_id)
                         self.db.save_news_intel(
                             code=code,
                             name=resolved_stock_name,
@@ -905,6 +1028,26 @@ class StockAnalysisPipeline:
                             query_context=query_context
                         )
                         logger.info(f"[{code}] Agent 模式: 新闻情报已保存 {len(news_response.results)} 条")
+                    else:
+                        from src.services.akshare_news_fallback import (
+                            is_ashare_stock_code,
+                            persist_akshare_news_intel,
+                        )
+
+                        if is_ashare_stock_code(code):
+                            saved = persist_akshare_news_intel(
+                                self.db,
+                                code=code,
+                                name=resolved_stock_name,
+                                stock_name=resolved_stock_name,
+                                query_context=query_context,
+                            )
+                            if saved:
+                                logger.info(
+                                    "[%s] Agent 模式: 在线搜索无结果，AkShare 新闻已入库 %s 条",
+                                    code,
+                                    saved,
+                                )
                 except Exception as e:
                     logger.warning(f"[{code}] Agent 模式保存新闻情报失败: {e}")
 
