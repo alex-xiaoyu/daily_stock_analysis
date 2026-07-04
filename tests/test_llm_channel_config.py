@@ -10,9 +10,12 @@ from src.config import (
     ANSPIRE_LLM_MODEL_DEFAULT,
     Config,
     get_effective_agent_models_to_try,
+    get_effective_litellm_models_to_try,
+    get_effective_litellm_primary_model,
     get_effective_agent_primary_model,
     get_fixed_litellm_temperature,
     normalize_litellm_temperature,
+    resolve_agent_router_model,
 )
 from src.llm.generation_params import (
     apply_litellm_generation_params,
@@ -627,7 +630,50 @@ class LLMChannelConfigTestCase(unittest.TestCase):
         self.assertEqual(get_effective_agent_primary_model(config), "gpt4o")
         self.assertEqual(
             get_effective_agent_models_to_try(config),
-            ["gpt4o", "openai/gpt-4o-mini"],
+            ["gpt4o"],
+        )
+
+    @patch("src.config.setup_env")
+    @patch.object(Config, "_parse_litellm_yaml", return_value=[])
+    def test_openrouter_fallback_short_names_resolve_to_router_aliases(self, _mock_parse_yaml, _mock_setup_env) -> None:
+        env = {
+            "LLM_CHANNELS": "openrouter",
+            "LLM_OPENROUTER_PROTOCOL": "openai",
+            "LLM_OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1",
+            "LLM_OPENROUTER_API_KEY": "sk-or-test",
+            "LLM_OPENROUTER_MODELS": (
+                "deepseek/deepseek-v4-flash:free,"
+                "qwen/qwen3-next-80b-a3b-instruct:free,"
+                "meta-llama/llama-3.3-70b-instruct:free"
+            ),
+            "LITELLM_MODEL": "deepseek/deepseek-v4-flash:free",
+            "LITELLM_FALLBACK_MODELS": (
+                "qwen/qwen3-next-80b-a3b-instruct:free,"
+                "meta-llama/llama-3.3-70b-instruct:free"
+            ),
+        }
+
+        with patch.dict(os.environ, env, clear=True):
+            config = Config._load_from_env()
+
+        expected_primary = "deepseek/deepseek-v4-flash:free"
+        expected_qwen = "openai/qwen/qwen3-next-80b-a3b-instruct:free"
+        expected_llama = "openai/meta-llama/llama-3.3-70b-instruct:free"
+
+        self.assertEqual(config.llm_model_list[0]["model_name"], expected_primary)
+        self.assertEqual(get_effective_agent_primary_model(config), expected_primary)
+        self.assertEqual(
+            get_effective_agent_models_to_try(config),
+            [expected_primary, expected_qwen, expected_llama],
+        )
+        self.assertEqual(
+            resolve_agent_router_model("qwen/qwen3-next-80b-a3b-instruct:free", config),
+            expected_qwen,
+        )
+        self.assertEqual(get_effective_litellm_primary_model(config), expected_primary)
+        self.assertEqual(
+            get_effective_litellm_models_to_try(config),
+            [expected_primary, expected_qwen, expected_llama],
         )
 
 

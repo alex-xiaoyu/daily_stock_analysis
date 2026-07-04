@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, Check, Plus, SlidersHorizontal } from 'lucide-react';
+import { BarChart3, Check, Layers, Plus, SlidersHorizontal } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
 import { analysisApi } from '../api/analysis';
@@ -12,6 +12,7 @@ import { StockAutocomplete } from '../components/StockAutocomplete';
 import { HistoryList } from '../components/history';
 import { ReportMarkdown, ReportSummary } from '../components/report';
 import { AddToTrackPoolDialog } from '../components/trackPool/AddToTrackPoolDialog';
+import { TrackPoolGapsBanner } from '../components/home/TrackPoolGapsBanner';
 import { TaskPanel } from '../components/tasks';
 import {
   buildAnalysisEntryReason,
@@ -37,6 +38,10 @@ const HomePage: React.FC = () => {
   const [showAddAllTrackPoolConfirm, setShowAddAllTrackPoolConfirm] = useState(false);
   const [isAddingAllToTrackPool, setIsAddingAllToTrackPool] = useState(false);
   const [isSubmittingMarketReview, setIsSubmittingMarketReview] = useState(false);
+  const [trackPoolCount, setTrackPoolCount] = useState(0);
+  const [showAnalyzeTrackPoolConfirm, setShowAnalyzeTrackPoolConfirm] = useState(false);
+  const [isAnalyzingTrackPool, setIsAnalyzingTrackPool] = useState(false);
+  const [trackPoolAnalyzeNotice, setTrackPoolAnalyzeNotice] = useState<MarketReviewNotice>(null);
   const [marketReviewNotice, setMarketReviewNotice] = useState<MarketReviewNotice>(null);
   const [marketReviewError, setMarketReviewError] = useState<ParsedApiError | null>(null);
   const [marketReviewReport, setMarketReviewReport] = useState<string | null>(null);
@@ -129,8 +134,11 @@ const HomePage: React.FC = () => {
   const refreshTrackPoolCodes = useCallback(async () => {
     try {
       const pool = await analysisApi.getTrackPool();
-      setTrackPoolCodes(new Set((pool.items ?? []).map((item) => item.code)));
+      const items = pool.items ?? [];
+      setTrackPoolCount(items.length);
+      setTrackPoolCodes(new Set(items.map((item) => item.code)));
     } catch {
+      setTrackPoolCount(0);
       setTrackPoolCodes(new Set());
     }
   }, []);
@@ -512,6 +520,43 @@ const HomePage: React.FC = () => {
     }
   }, [notify, pollMarketReviewStatus, scrollMarketReviewFeedbackIntoView]);
 
+  const handleAnalyzeTrackPoolAll = useCallback(async () => {
+    if (trackPoolCount < 1) {
+      return;
+    }
+    setShowAnalyzeTrackPoolConfirm(false);
+    setIsAnalyzingTrackPool(true);
+    setTrackPoolAnalyzeNotice(null);
+    setMarketReviewError(null);
+    try {
+      const result = await analysisApi.analyzeTrackPoolGaps({
+        scope: 'all',
+        notify,
+        forceRefresh: true,
+      });
+      const accepted = Array.isArray(result.accepted) ? result.accepted.length : 0;
+      const duplicates = Array.isArray(result.duplicates) ? result.duplicates.length : 0;
+      const msg = String(result.message || '');
+      setTrackPoolAnalyzeNotice({
+        variant: accepted > 0 ? 'success' : 'warning',
+        title: accepted > 0 ? '跟踪池分析已提交' : '未提交新任务',
+        message:
+          accepted > 0
+            ? `已加入队列 ${accepted} 只${duplicates > 0 ? `，${duplicates} 只已在分析中已跳过` : ''}。请在左侧任务栏查看进度，完成后会出现在历史列表。`
+            : msg || '所有标的已在分析队列中或跟踪池为空。',
+      });
+      await refreshHistory();
+    } catch (err: unknown) {
+      setTrackPoolAnalyzeNotice({
+        variant: 'danger',
+        title: '批量分析失败',
+        message: getParsedApiError(err).message,
+      });
+    } finally {
+      setIsAnalyzingTrackPool(false);
+    }
+  }, [trackPoolCount, notify, refreshHistory]);
+
   const handleCopyMarketReviewReport = useCallback(() => {
     if (!marketReviewReport) {
       return;
@@ -788,6 +833,20 @@ const HomePage: React.FC = () => {
                 type="button"
                 variant="secondary"
                 size="md"
+                isLoading={isAnalyzingTrackPool}
+                loadingText="提交中"
+                disabled={trackPoolCount < 1 || isAnalyzing}
+                onClick={() => setShowAnalyzeTrackPoolConfirm(true)}
+                className="h-10 flex-1 whitespace-nowrap md:flex-none"
+                data-testid="analyze-track-pool-all"
+              >
+                <Layers className="h-4 w-4" aria-hidden="true" />
+                跟踪池全部分析{trackPoolCount > 0 ? ` (${trackPoolCount})` : ''}
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="md"
                 isLoading={isSubmittingMarketReview}
                 loadingText="提交中"
                 onClick={() => void handleTriggerMarketReview()}
@@ -886,6 +945,19 @@ const HomePage: React.FC = () => {
             data-testid="home-dashboard-scroll"
             className="flex-1 min-w-0 min-h-0 overflow-x-auto overflow-y-auto px-3 pb-4 md:px-6 touch-pan-y"
           >
+            <TrackPoolGapsBanner onTasksSubmitted={() => void refreshHistory()} />
+
+            {trackPoolAnalyzeNotice ? (
+              <div className="mb-3">
+                <InlineAlert
+                  variant={trackPoolAnalyzeNotice.variant}
+                  title={trackPoolAnalyzeNotice.title}
+                  message={trackPoolAnalyzeNotice.message}
+                  className="rounded-xl px-3 py-2 text-xs shadow-none"
+                />
+              </div>
+            ) : null}
+
             {marketReviewNotice ? (
               <div className="mb-3">
                 <InlineAlert
@@ -1068,6 +1140,20 @@ const HomePage: React.FC = () => {
         isDanger
         onConfirm={handleDeleteAllVisibleHistory}
         onCancel={() => setShowDeleteAllConfirm(false)}
+      />
+
+      <ConfirmDialog
+        isOpen={showAnalyzeTrackPoolConfirm}
+        title="跟踪池全部分析"
+        message={
+          trackPoolCount > 0
+            ? `将对跟踪池中 ${trackPoolCount} 只股票依次提交首页个股分析（含已在历史中的也会强制刷新）。任务较多时请耐心等待，可在左侧任务栏查看进度。`
+            : '跟踪池为空，请先在跟踪池页添加标的。'
+        }
+        confirmText={isAnalyzingTrackPool ? '提交中...' : '开始分析'}
+        cancelText="取消"
+        onConfirm={() => void handleAnalyzeTrackPoolAll()}
+        onCancel={() => setShowAnalyzeTrackPoolConfirm(false)}
       />
 
       <ConfirmDialog

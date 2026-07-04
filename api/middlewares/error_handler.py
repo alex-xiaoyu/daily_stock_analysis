@@ -67,6 +67,29 @@ class ErrorHandlerMiddleware(BaseHTTPMiddleware):
             )
 
 
+class ApiUnknownRouteMiddleware(BaseHTTPMiddleware):
+    """
+    SPA 的 GET `/{path}` 回退会与未注册的 API 路径撞车，导致 POST 返回 405。
+    将 /api/* 上的 405 统一为 404，便于前端识别「接口不存在/需重启服务」。
+    """
+
+    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        response = await call_next(request)
+        if (
+            response.status_code == 405
+            and request.url.path.startswith("/api/")
+            and request.method.upper() not in ("GET", "HEAD", "OPTIONS")
+        ):
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "not_found",
+                    "message": f"API endpoint {request.url.path} not found",
+                },
+            )
+        return response
+
+
 def add_error_handlers(app) -> None:
     """
     添加全局异常处理器
@@ -76,6 +99,8 @@ def add_error_handlers(app) -> None:
     Args:
         app: FastAPI 应用实例
     """
+    app.add_middleware(ApiUnknownRouteMiddleware)
+
     from fastapi import HTTPException
     from fastapi.exceptions import RequestValidationError
     

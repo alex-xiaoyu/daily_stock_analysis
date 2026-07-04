@@ -266,6 +266,56 @@ class TrackPoolAddResponse(BaseModel):
     message: str = Field(..., description="提示")
 
 
+class TrackPoolAnalysisGapItem(BaseModel):
+    """跟踪池内尚未有首页全量分析的标的。"""
+
+    code: str = Field(..., description="股票代码")
+    name: Optional[str] = Field(None, description="名称")
+    status: Optional[str] = Field(None, description="watch | holding")
+    source: Optional[str] = Field(None, description="入池来源")
+    reason: str = Field("no_home_analysis", description="缺口原因")
+    detail: str = Field("", description="说明")
+
+
+class TrackPoolAnalysisGapsResponse(BaseModel):
+    """跟踪池 vs analysis_history 缺口。"""
+
+    stale_days: int = Field(30, description="判定窗口（天）")
+    checked_at: Optional[str] = Field(None, description="检查时间")
+    pool_count: int = Field(0, description="活跃跟踪池数量")
+    covered_count: int = Field(0, description="窗口内已有分析记录")
+    missing_count: int = Field(0, description="缺分析记录数量")
+    missing: List[TrackPoolAnalysisGapItem] = Field(default_factory=list)
+    missing_codes: List[str] = Field(default_factory=list)
+
+
+class TrackPoolAnalyzeGapsRequest(BaseModel):
+    """一键分析跟踪池标的。"""
+
+    scope: str = Field(
+        "missing",
+        description="missing=仅未覆盖；all=跟踪池全部活跃标的",
+        pattern="^(missing|all)$",
+    )
+    stale_days: int = Field(30, ge=1, le=365, description="scope=missing 时的判定窗口（天）")
+    report_type: str = Field("detailed", description="报告类型")
+    notify: bool = Field(False, description="是否推送通知")
+    force_refresh: bool = Field(True, description="是否强制刷新")
+
+
+class TrackPoolAnalyzePoolRequest(BaseModel):
+    """一键分析跟踪池（首页全量报告）。"""
+
+    report_type: str = Field("detailed", description="报告类型")
+    notify: bool = Field(False, description="是否推送通知")
+    force_refresh: bool = Field(True, description="是否强制刷新")
+    only_missing: bool = Field(
+        True,
+        description="true=仅缺口标的；false=池内全部 watch/holding",
+    )
+    stale_days: int = Field(30, ge=1, le=365, description="only_missing 时判定窗口")
+
+
 class DailyPicksPickItem(BaseModel):
     code: str
     name: Optional[str] = None

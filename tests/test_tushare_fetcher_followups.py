@@ -154,6 +154,34 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         self.assertAlmostEqual(chip.concentration_70, 0.1)
         self.assertEqual(rate_limit_mock.call_count, 3)
 
+    def test_get_hot_stocks_reads_tushare_ths_hot(self) -> None:
+        fetcher = self._make_fetcher()
+        fetcher._api.ths_hot.return_value = pd.DataFrame(
+            {
+                "trade_date": ["20260526"],
+                "ts_code": ["300750.SZ"],
+                "ts_name": ["宁德时代"],
+                "rank": [1],
+                "pct_change": [2.35],
+                "current_price": [198.6],
+                "concept": ['["固态电池","新能源车"]'],
+                "rank_reason": ["成交活跃"],
+                "hot": [214462.0],
+                "rank_time": ["22:30:00"],
+            }
+        )
+
+        with patch.object(fetcher, "_check_rate_limit") as rate_limit_mock:
+            rows = fetcher.get_hot_stocks(20, date="20260526")
+
+        self.assertIsNotNone(rows)
+        if rows is None:
+            self.fail("expected ths_hot rows")
+        self.assertEqual(rows[0]["code"], "300750")
+        self.assertEqual(rows[0]["source"], "同花顺热榜")
+        self.assertEqual(rows[0]["hot"], 214462.0)
+        self.assertEqual(rate_limit_mock.call_count, 1)
+
     def test_convert_stock_code_accepts_exchange_prefixed_a_share(self) -> None:
         fetcher = self._make_fetcher()
 

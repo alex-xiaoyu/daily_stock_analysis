@@ -132,8 +132,19 @@ async def app_lifespan(app: FastAPI):
     """Initialize and release shared services for the app lifecycle."""
     app.state.system_config_service = SystemConfigService()
     try:
+        from src.config import get_config
+        from src.services.ths_realtime_news_poller import (
+            start_ths_realtime_news_poller,
+            stop_ths_realtime_news_poller,
+        )
+
+        start_ths_realtime_news_poller(get_config())
         yield
     finally:
+        try:
+            stop_ths_realtime_news_poller()
+        except Exception:
+            pass
         if hasattr(app.state, "system_config_service"):
             delattr(app.state, "system_config_service")
 

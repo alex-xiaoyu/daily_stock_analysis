@@ -41,6 +41,10 @@ from src.services.daily_picks_fetch import (
     validate_spot_market_quality,
     unwrap_daily_dataframe,
 )
+from src.services.daily_picks_action_plan import (
+    build_tomorrow_action_plan,
+    plan_entry_stop_from_plan,
+)
 from src.services.daily_picks_regime import (
     DailyPicksRuntime,
     MarketRegime,
@@ -102,6 +106,9 @@ class DailyPickCandidate:
     risk_factors: List[str] = field(default_factory=list)
     entry_hint: str = ""
     stop_hint: str = ""
+    tomorrow_action: str = ""
+    tomorrow_plan_detail: str = ""
+    ref_close: float = 0.0
     inflow_5d: float = 0.0
     composite_score: float = 0.0
     is_new_pick: bool = False
@@ -117,16 +124,17 @@ class DailyPickCandidate:
             f"{self.signal_score} | {self.buy_signal} | {self.bias_ma5:+.2f}% | "
             f"{self.volume_ratio_5d:.2f} | {self.today_change_pct:+.2f}% | "
             f"{self.inflow_5d/1e8:.2f}亿 | {reasons} | {risks} | "
-            f"{self.entry_hint or '-'} | {self.stop_hint or '-'} |"
+            f"{self.tomorrow_action or self.entry_hint or '-'} | {self.stop_hint or '-'} |"
         )
 
     def to_momentum_markdown_row(self, rank: int) -> str:
         reasons = "；".join(self.signal_reasons[:2]) if self.signal_reasons else "-"
         risks = "；".join(self.risk_factors[:2]) if self.risk_factors else "高位波动，严禁追涨"
+        action = self.tomorrow_action or self.entry_hint or "-"
         return (
             f"| {rank} | {self.code} | {self.name} | {self.today_change_pct:+.2f}% | "
             f"{self.bias_ma5:+.2f}% | {self.volume_ratio_5d:.2f} | {self.signal_score} | "
-            f"{self.turnover_rate:.2f}% | {reasons} | {risks} |"
+            f"{self.turnover_rate:.2f}% | {action} | {reasons} | {risks} |"
         )
 
 
@@ -483,6 +491,14 @@ def _analyze_one(
         return None
 
     entry, stop = _build_entry_stop_hints(result, rt)
+    plan = build_tomorrow_action_plan(
+        result,
+        df=df,
+        today_change_pct=today_pct,
+        track="winrate",
+        regime=rt.regime,
+    )
+    entry, stop = plan_entry_stop_from_plan(plan)
     return DailyPickCandidate(
         code=code,
         name=name or code,
@@ -498,6 +514,9 @@ def _analyze_one(
         risk_factors=list(result.risk_factors[:4]),
         entry_hint=entry,
         stop_hint=stop,
+        tomorrow_action=plan.to_table_cell(),
+        tomorrow_plan_detail=plan.to_detail_block(code, name or code),
+        ref_close=plan.ref_close,
         inflow_5d=flow_score,
         holding_style=rt.holding_style,
         pick_track="winrate",
@@ -542,7 +561,15 @@ def _analyze_one_momentum(
         return None
 
     risks = list(result.risk_factors[:3])
-    risks.append("⚠️ 强势观察：仅作翌日分歧/回踩跟踪，禁止开盘追涨")
+    risks.append("⚠️ 强势表：须按翌日跳空纪律执行，禁止空泛观望")
+    plan = build_tomorrow_action_plan(
+        result,
+        df=df,
+        today_change_pct=today_pct,
+        track="momentum",
+        regime=rt.regime,
+    )
+    entry, stop = plan_entry_stop_from_plan(plan)
     return DailyPickCandidate(
         code=code,
         name=name or code,
@@ -556,8 +583,11 @@ def _analyze_one_momentum(
         amount_yi=_safe_float(spot_row.get("_amount")) / 1e8,
         signal_reasons=list(result.signal_reasons[:3]) or ["当日强势"],
         risk_factors=risks[:4],
-        entry_hint="翌日分歧低吸或回踩 MA5/MA10，不追涨停价",
-        stop_hint="跌破今日阳线实体下沿或亏损超 4% 减仓",
+        entry_hint=entry,
+        stop_hint=stop,
+        tomorrow_action=plan.to_table_cell(),
+        tomorrow_plan_detail=plan.to_detail_block(code, name or code),
+        ref_close=plan.ref_close,
         inflow_5d=0.0,
         holding_style=rt.holding_style,
         pick_track="momentum",

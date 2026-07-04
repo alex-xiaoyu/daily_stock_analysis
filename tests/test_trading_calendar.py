@@ -194,9 +194,13 @@ class NextTradingDateTestCase(unittest.TestCase):
                 "cn", current_time=current_time
             )
             nxt = trading_calendar.get_next_trading_date("cn", current_time=current_time)
+            prev = trading_calendar.get_previous_trading_date(
+                "cn", before_date=date(2026, 5, 22)
+            )
 
         self.assertEqual(effective, date(2026, 5, 21))
         self.assertEqual(nxt, date(2026, 5, 22))
+        self.assertEqual(prev, date(2026, 5, 21))
 
 
 class ComputeEffectiveRegionTestCase(unittest.TestCase):

@@ -127,6 +127,26 @@ class ToolRegistry:
     def __contains__(self, name: str) -> bool:
         return name in self._tools
 
+    def resolve_tool_name(self, name: str) -> str:
+        """Normalize model-emitted tool names (namespaces, channel suffixes)."""
+        raw = (name or "").strip()
+        if not raw:
+            return raw
+        if "<|" in raw:
+            raw = raw.split("<|", 1)[0].strip()
+        if raw.endswith(".json"):
+            raw = raw[:-5].strip()
+        if raw in self._tools:
+            return raw
+        if ":" in raw:
+            short = raw.split(":", 1)[-1].strip()
+            if short in self._tools:
+                return short
+        for known in self._tools:
+            if raw.startswith(known):
+                return known
+        return raw
+
     # ----- Schema generation -----
 
     def to_openai_tools(self) -> List[dict]:
@@ -144,12 +164,12 @@ class ToolRegistry:
 
         Supports Gemini namespaced tool names (e.g. default_api:get_realtime_quote -> get_realtime_quote).
         """
-        tool_def = self._tools.get(name)
-        if tool_def is None and ":" in name:
-            # Gemini may return namespaced names like default_api:get_realtime_quote
-            tool_def = self._tools.get(name.split(":", 1)[-1])
+        resolved = self.resolve_tool_name(name)
+        tool_def = self._tools.get(resolved)
         if tool_def is None:
-            raise KeyError(f"Tool '{name}' not found in registry. Available: {self.list_names()}")
+            raise KeyError(
+                f"Tool '{name}' not found in registry. Available: {self.list_names()}"
+            )
 
         return tool_def.handler(**kwargs)
 

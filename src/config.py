@@ -91,6 +91,8 @@ def _has_gotify_base_url(value: Optional[str]) -> bool:
 
 AGENT_MAX_STEPS_DEFAULT = 10
 FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT = 8.0
+STOCK_MEMORY_FUNDAMENTAL_TIMEOUT_SECONDS_DEFAULT = 45.0
+STOCK_MEMORY_FUNDAMENTAL_FETCH_TIMEOUT_SECONDS_DEFAULT = 12.0
 NEWS_STRATEGY_WINDOWS: Dict[str, int] = {
     "ultra_short": 1,
     "short": 3,
@@ -450,6 +452,65 @@ def normalize_agent_litellm_model(
     return normalized_model
 
 
+def resolve_agent_router_model(
+    model: str,
+    config: "Config",
+    *,
+    configured_models: Optional[set[str]] = None,
+) -> str:
+    """Map user-facing model id to Router ``model_name`` (channel-normalized).
+
+    ``LITELLM_FALLBACK_MODELS`` often uses short OpenRouter ids like
+    ``qwen/qwen3-next-80b-a3b-instruct:free``, while ``llm_model_list`` stores
+    ``openai/qwen/qwen3-next-80b-a3b-instruct:free``. Without this mapping,
+    Agent fallback skips the Router and LiteLLM cannot resolve the provider.
+    """
+    raw = (model or "").strip()
+    if not raw:
+        return ""
+
+    model_list = getattr(config, "llm_model_list", []) or []
+    configured_list = get_configured_llm_models(model_list)
+    configured = configured_models if configured_models is not None else set(configured_list)
+
+    if raw in configured:
+        return raw
+
+    for ch in getattr(config, "llm_channels", []) or []:
+        candidate = normalize_llm_channel_model(
+            raw,
+            ch.get("protocol"),
+            ch.get("base_url"),
+        )
+        if candidate in configured:
+            return candidate
+
+    def _terminal_id(name: str) -> str:
+        return (name or "").split("/")[-1].lower()
+
+    tid = _terminal_id(raw)
+    if tid:
+        matches = [m for m in configured_list if _terminal_id(m) == tid]
+        if len(matches) == 1:
+            return matches[0]
+        openai_matches = [m for m in matches if m.startswith("openai/")]
+        if len(openai_matches) == 1:
+            return openai_matches[0]
+        if matches:
+            return matches[0]
+
+    for entry in model_list:
+        params = entry.get("litellm_params") or {}
+        wire = str(params.get("model") or "").strip()
+        alias = str(entry.get("model_name") or wire).strip()
+        if raw in {wire, alias}:
+            return alias or wire
+        if wire and (wire.endswith("/" + raw) or _terminal_id(wire) == tid):
+            return alias or wire
+
+    return normalize_agent_litellm_model(raw, configured_models=configured)
+
+
 def get_effective_agent_primary_model(config: "Config") -> str:
     """Return the effective Agent primary model with fallback inheritance."""
     configured_router_models = set(
@@ -460,33 +521,80 @@ def get_effective_agent_primary_model(config: "Config") -> str:
         configured_models=configured_router_models,
     )
     if configured_agent_model:
-        return configured_agent_model
-    return (getattr(config, "litellm_model", "") or "").strip()
+        return resolve_agent_router_model(
+            configured_agent_model,
+            config,
+            configured_models=configured_router_models,
+        )
+    litellm_model = (getattr(config, "litellm_model", "") or "").strip()
+    if litellm_model:
+        return resolve_agent_router_model(
+            litellm_model,
+            config,
+            configured_models=configured_router_models,
+        )
+    return ""
 
 
-def get_effective_agent_models_to_try(config: "Config") -> List[str]:
-    """Return Agent model try-order: primary + global fallbacks (deduped)."""
+def _dedupe_resolved_router_models(
+    config: "Config",
+    raw_models: List[str],
+) -> List[str]:
+    """Resolve short OpenRouter ids to Router aliases and dedupe try-order."""
     configured_router_models = set(
         get_configured_llm_models(getattr(config, "llm_model_list", []) or [])
     )
-    raw_models = [get_effective_agent_primary_model(config)] + (
-        getattr(config, "litellm_fallback_models", []) or []
-    )
-    seen = set()
+    seen: set[str] = set()
     ordered_models: List[str] = []
     for model in raw_models:
         normalized_model = (model or "").strip()
         if not normalized_model:
             continue
-        dedupe_key = normalize_agent_litellm_model(
+        resolved = resolve_agent_router_model(
             normalized_model,
+            config,
+            configured_models=configured_router_models,
+        )
+        dedupe_key = normalize_agent_litellm_model(
+            resolved,
             configured_models=configured_router_models,
         )
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
-        ordered_models.append(normalized_model)
+        ordered_models.append(resolved)
     return ordered_models
+
+
+def get_effective_litellm_primary_model(config: "Config") -> str:
+    """Return Analyzer/main LLM primary model (LITELLM_MODEL), router-resolved."""
+    configured_router_models = set(
+        get_configured_llm_models(getattr(config, "llm_model_list", []) or [])
+    )
+    litellm_model = (getattr(config, "litellm_model", "") or "").strip()
+    if not litellm_model:
+        return ""
+    return resolve_agent_router_model(
+        litellm_model,
+        config,
+        configured_models=configured_router_models,
+    )
+
+
+def get_effective_litellm_models_to_try(config: "Config") -> List[str]:
+    """Return Analyzer/main LLM try-order: LITELLM_MODEL + fallbacks (deduped)."""
+    raw_models = [get_effective_litellm_primary_model(config)] + (
+        getattr(config, "litellm_fallback_models", []) or []
+    )
+    return _dedupe_resolved_router_models(config, raw_models)
+
+
+def get_effective_agent_models_to_try(config: "Config") -> List[str]:
+    """Return Agent model try-order: primary + global fallbacks (deduped)."""
+    raw_models = [get_effective_agent_primary_model(config)] + (
+        getattr(config, "litellm_fallback_models", []) or []
+    )
+    return _dedupe_resolved_router_models(config, raw_models)
 
 
 def setup_env(override: bool = False):
@@ -799,7 +907,14 @@ class Config:
     daily_picks_min_turnover_pct: float = 0.3
     daily_picks_min_amount_yi: float = 0.5
     daily_picks_workers: int = 2
+    daily_picks_llm_enabled: bool = True
     daily_picks_llm_review: bool = False
+    daily_picks_llm_max_winrate: int = 10
+    daily_picks_llm_max_momentum: int = 8
+    daily_picks_llm_max_tokens: int = 2400
+    daily_picks_llm_temperature: float = 0.35
+    # 全市场现货降级（新浪无换手/自选股降级等）时不调用 LLM 交叉复核
+    daily_picks_llm_require_complete_data: bool = True
     # 胜率优先：大盘 / 板块 / 主力资金流（默认关闭，与旧行为兼容）
     daily_picks_require_market_uptrend: bool = False
     daily_picks_require_sector_strength: bool = False
@@ -830,6 +945,8 @@ class Config:
     daily_picks_include_global: bool = True
     daily_picks_dual_table: bool = True
     daily_picks_momentum_top_n: int = 8
+    # 跑选股前自动回填「目标交易日已收盘」记录的次日验证（见 daily_picks_validation）
+    daily_picks_auto_validate: bool = True
     daily_picks_conservative_mode: str = "balanced"
     # 跟踪池 / Stock Memory：每日复盘 + 个股档案（见 docs/stock-memory.md）
     stock_memory_enabled: bool = False
@@ -839,6 +956,82 @@ class Config:
     stock_memory_momentum_add_n: int = 2
     stock_memory_merge_pool_into_stock_list: bool = True
     stock_memory_review_band_pct: float = 1.5
+    stock_memory_enrich_data: bool = True
+    stock_memory_agent_enabled: bool = False
+    stock_memory_agent_max_steps: int = 6
+    stock_memory_agent_timeout_s: float = 120.0
+    # 反思复盘：日 K + 盘中结构为主，默认不用基本面块拖垮 LLM
+    stock_memory_reflection_mode: bool = True
+    stock_memory_reflection_agent_enabled: bool = True
+    stock_memory_reflection_agent_max_steps: int = 8
+    stock_memory_reflection_agent_timeout_s: float = 180.0
+    stock_memory_reflection_daily_bars: int = 15
+    stock_memory_enrich_fundamental: bool = False
+    stock_memory_enrich_chip: bool = False
+    stock_memory_enrich_news: bool = True
+    # 数据不全（首日不评判/缺涨跌/缺预测）时跳过 LLM，仅程序模板
+    stock_memory_skip_llm_when_incomplete: bool = True
+    # 短线 Agent：情绪周期 + 共振评分 + 四层 Markdown（见 docs/short-term-agent.md）
+    short_term_agent_enabled: bool = False
+    short_term_use_llm: bool = True
+    short_term_enrich_chip: bool = True
+    short_term_enrich_news: bool = True
+    short_term_limit_pool_n: int = 30
+    short_term_hot_stocks_n: int = 20
+    short_term_market_prefetch_limit_pool_n: int = 500
+    short_term_market_prefetch_hot_n: int = 100
+    short_term_market_prefetch_sector_n: int = 30
+    short_term_market_prefetch_spot: bool = True
+    short_term_top_alerts: int = 10
+    short_term_agent_max_steps: int = 6
+    short_term_agent_timeout_s: float = 120.0
+    short_term_agent_max_tokens: int = 8192
+    # 极致复盘：market_facts 就绪时默认无工具单次生成，避免 step1 五工具并行超时
+    short_term_market_text_only_enabled: bool = True
+    short_term_market_text_timeout_s: float = 480.0
+    short_term_market_prefetch_external_review: bool = True
+    short_term_market_external_review_timeout_s: float = 45.0
+    short_term_market_tool_batch_timeout_s: float = 120.0
+    # 休市快讯：全量拉取 → 板块分组 → 多空筛选后注入次日推荐（关则沿用 raw 前 25 条）
+    post_bar_news_analysis_enabled: bool = True
+    post_bar_news_fetch_limit: int = 0  # 0=不截断，按 bar_date 15:00 后全量
+    ths_news_enrich_enabled: bool = True
+    ths_news_lookback_hours: int = 48
+    ths_news_llm_enrich_enabled: bool = True
+    ths_news_llm_enrich_max_tokens: int = 1800
+    ths_news_llm_enrich_temperature: float = 0.2
+    short_term_practice_staged_enabled: bool = False
+    short_term_practice_staged_timeout_s: float = 900.0
+    short_term_practice_staged_step_timeout_s: float = 180.0
+    short_term_practice_staged_parallel: bool = False
+    short_term_assistant_validate_retry: bool = True
+    short_term_practice_validate_max_retries: int = 3
+    short_term_cache_market: bool = True
+    short_term_cache_scores: bool = True
+    # 收盘后策略教训：复盘结束写 strategy_knowledge.json，并注入短线 Web 助手
+    short_term_auto_lessons: bool = True
+    short_term_lessons_llm_enabled: bool = True
+    short_term_lessons_max_tokens: int = 1200
+    short_term_lessons_temperature: float = 0.3
+    short_term_strategy_adjust_enabled: bool = True
+    short_term_strong_attack: int = 72
+    short_term_light_test: int = 52
+    short_term_observe: int = 50
+    short_term_alert_threshold: int = 52
+    short_term_max_bomb_deduction: float = 5.0
+    short_term_capital_missing_default_score: float = 18.0
+    short_term_llm_temperature: float = 0.4
+    short_term_funds_weight: float = 40.0
+    short_term_emotion_weight: float = 18.0
+    short_term_chip_weight: float = 15.0
+    short_term_technical_weight: float = 20.0
+    short_term_catalyst_weight: float = 7.0
+    short_term_risk_adjustment: bool = True
+    # 短线评分资金维：走 stock-analyzer-skill Playwright 读 zjlx 页主力净比
+    short_term_use_skill_fund_flow: bool = True
+    # skill/zjlx 失败时用 AKShare stock_individual_fund_flow 补主力净比
+    short_term_use_akshare_fund_flow: bool = True
+    short_term_data_first: bool = True
     # 交易日检查：默认启用，非交易日跳过执行；设为 false 或 --force-run 可强制执行（Issue #373）
     trading_day_check_enabled: bool = True
 
@@ -849,6 +1042,23 @@ class Config:
     enable_realtime_technical_indicators: bool = True
     # 筹码分布开关（该接口不稳定，云端部署建议关闭）
     enable_chip_distribution: bool = True
+    # 筹码优先 Tushare(cyq_chips)，避免本机 MiniRacer 坏时反复撞东财
+    chip_prefer_tushare: bool = True
+    # 跟踪复盘：基本面总预算/单步超时（高于主分析 pipeline 的 8s，减少 capital_flow timeout）
+    stock_memory_fundamental_timeout_seconds: float = STOCK_MEMORY_FUNDAMENTAL_TIMEOUT_SECONDS_DEFAULT
+    stock_memory_fundamental_fetch_timeout_seconds: float = STOCK_MEMORY_FUNDAMENTAL_FETCH_TIMEOUT_SECONDS_DEFAULT
+    # 跟踪复盘：SearXNG 失败后是否用东财个股新闻兜底
+    stock_memory_akshare_news_fallback: bool = True
+    # 同花顺 7×24 实时快讯（落盘 data/ths_realtime_news.json，优先于东财兜底）
+    ths_realtime_news_enabled: bool = True
+    ths_realtime_news_auto_fetch: bool = True
+    ths_realtime_news_max_items: int = 800
+    ths_realtime_news_fetch_pages: int = 2
+    ths_realtime_news_poll_pages: int = 1
+    ths_realtime_news_stale_minutes: float = 5.0
+    ths_realtime_news_background_poll: bool = True
+    ths_realtime_news_poll_interval_seconds: int = 10
+    ths_realtime_news_auto_on_short_term_review: bool = True
     # 东财接口补丁开关
     enable_eastmoney_patch: bool = False
     # 实时行情数据源优先级（逗号分隔）
@@ -1665,7 +1875,35 @@ class Config:
             daily_picks_workers=parse_env_int(
                 os.getenv('DAILY_PICKS_WORKERS'), 2, field_name='DAILY_PICKS_WORKERS', minimum=1, maximum=8
             ),
+            daily_picks_llm_enabled=os.getenv('DAILY_PICKS_LLM_ENABLED', 'true').lower() != 'false',
             daily_picks_llm_review=os.getenv('DAILY_PICKS_LLM_REVIEW', 'false').lower() == 'true',
+            daily_picks_llm_max_winrate=parse_env_int(
+                os.getenv('DAILY_PICKS_LLM_MAX_WINRATE'),
+                10,
+                field_name='DAILY_PICKS_LLM_MAX_WINRATE',
+                minimum=3,
+            ),
+            daily_picks_llm_max_momentum=parse_env_int(
+                os.getenv('DAILY_PICKS_LLM_MAX_MOMENTUM'),
+                8,
+                field_name='DAILY_PICKS_LLM_MAX_MOMENTUM',
+                minimum=2,
+            ),
+            daily_picks_llm_max_tokens=parse_env_int(
+                os.getenv('DAILY_PICKS_LLM_MAX_TOKENS'),
+                2400,
+                field_name='DAILY_PICKS_LLM_MAX_TOKENS',
+                minimum=800,
+            ),
+            daily_picks_llm_temperature=parse_env_float(
+                os.getenv('DAILY_PICKS_LLM_TEMPERATURE'),
+                0.35,
+                field_name='DAILY_PICKS_LLM_TEMPERATURE',
+                minimum=0.0,
+            ),
+            daily_picks_llm_require_complete_data=os.getenv(
+                'DAILY_PICKS_LLM_REQUIRE_COMPLETE_DATA', 'true'
+            ).lower() != 'false',
             daily_picks_require_market_uptrend=os.getenv(
                 'DAILY_PICKS_REQUIRE_MARKET_UPTREND', 'false'
             ).lower() == 'true',
@@ -1768,6 +2006,9 @@ class Config:
             daily_picks_momentum_top_n=parse_env_int(
                 os.getenv('DAILY_PICKS_MOMENTUM_TOP_N'), 8, field_name='DAILY_PICKS_MOMENTUM_TOP_N', minimum=1, maximum=30
             ),
+            daily_picks_auto_validate=os.getenv(
+                'DAILY_PICKS_AUTO_VALIDATE', 'true'
+            ).lower() != 'false',
             daily_picks_conservative_mode=os.getenv(
                 'DAILY_PICKS_CONSERVATIVE_MODE', 'balanced'
             ).strip().lower(),
@@ -1799,6 +2040,347 @@ class Config:
                 field_name='STOCK_MEMORY_REVIEW_BAND_PCT',
                 minimum=0.1,
             ),
+            stock_memory_enrich_data=os.getenv(
+                'STOCK_MEMORY_ENRICH_DATA', 'true'
+            ).lower() != 'false',
+            stock_memory_agent_enabled=os.getenv(
+                'STOCK_MEMORY_AGENT_ENABLED', 'false'
+            ).lower() == 'true',
+            stock_memory_agent_max_steps=parse_env_int(
+                os.getenv('STOCK_MEMORY_AGENT_MAX_STEPS'),
+                6,
+                field_name='STOCK_MEMORY_AGENT_MAX_STEPS',
+                minimum=2,
+                maximum=15,
+            ),
+            stock_memory_agent_timeout_s=parse_env_float(
+                os.getenv('STOCK_MEMORY_AGENT_TIMEOUT_S'),
+                120.0,
+                field_name='STOCK_MEMORY_AGENT_TIMEOUT_S',
+                minimum=30.0,
+            ),
+            stock_memory_reflection_mode=os.getenv(
+                'STOCK_MEMORY_REFLECTION_MODE', 'true'
+            ).lower() != 'false',
+            stock_memory_reflection_agent_enabled=os.getenv(
+                'STOCK_MEMORY_REFLECTION_AGENT_ENABLED', 'true'
+            ).lower() != 'false',
+            stock_memory_reflection_agent_max_steps=parse_env_int(
+                os.getenv('STOCK_MEMORY_REFLECTION_AGENT_MAX_STEPS'),
+                8,
+                field_name='STOCK_MEMORY_REFLECTION_AGENT_MAX_STEPS',
+                minimum=3,
+                maximum=20,
+            ),
+            stock_memory_reflection_agent_timeout_s=parse_env_float(
+                os.getenv('STOCK_MEMORY_REFLECTION_AGENT_TIMEOUT_S'),
+                180.0,
+                field_name='STOCK_MEMORY_REFLECTION_AGENT_TIMEOUT_S',
+                minimum=60.0,
+            ),
+            stock_memory_reflection_daily_bars=parse_env_int(
+                os.getenv('STOCK_MEMORY_REFLECTION_DAILY_BARS'),
+                15,
+                field_name='STOCK_MEMORY_REFLECTION_DAILY_BARS',
+                minimum=5,
+                maximum=60,
+            ),
+            stock_memory_enrich_fundamental=os.getenv(
+                'STOCK_MEMORY_ENRICH_FUNDAMENTAL', 'false'
+            ).lower() == 'true',
+            stock_memory_enrich_chip=os.getenv(
+                'STOCK_MEMORY_ENRICH_CHIP', 'false'
+            ).lower() == 'true',
+            stock_memory_enrich_news=os.getenv(
+                'STOCK_MEMORY_ENRICH_NEWS', 'true'
+            ).lower() != 'false',
+            stock_memory_skip_llm_when_incomplete=os.getenv(
+                'STOCK_MEMORY_SKIP_LLM_WHEN_INCOMPLETE', 'true'
+            ).lower() != 'false',
+            short_term_agent_enabled=os.getenv(
+                'SHORT_TERM_AGENT_ENABLED', 'false'
+            ).lower() == 'true',
+            short_term_use_llm=os.getenv('SHORT_TERM_USE_LLM', 'true').lower() != 'false',
+            short_term_enrich_chip=os.getenv(
+                'SHORT_TERM_ENRICH_CHIP', 'true'
+            ).lower() == 'true',
+            short_term_enrich_news=os.getenv(
+                'SHORT_TERM_ENRICH_NEWS', 'true'
+            ).lower() != 'false',
+            short_term_limit_pool_n=parse_env_int(
+                os.getenv('SHORT_TERM_LIMIT_POOL_N'),
+                30,
+                field_name='SHORT_TERM_LIMIT_POOL_N',
+                minimum=10,
+                maximum=80,
+            ),
+            short_term_hot_stocks_n=parse_env_int(
+                os.getenv('SHORT_TERM_HOT_STOCKS_N'),
+                20,
+                field_name='SHORT_TERM_HOT_STOCKS_N',
+                minimum=20,
+                maximum=100,
+            ),
+            short_term_market_prefetch_limit_pool_n=parse_env_int(
+                os.getenv('SHORT_TERM_MARKET_PREFETCH_LIMIT_POOL_N'),
+                500,
+                field_name='SHORT_TERM_MARKET_PREFETCH_LIMIT_POOL_N',
+                minimum=30,
+                maximum=500,
+            ),
+            short_term_market_prefetch_hot_n=parse_env_int(
+                os.getenv('SHORT_TERM_MARKET_PREFETCH_HOT_N'),
+                100,
+                field_name='SHORT_TERM_MARKET_PREFETCH_HOT_N',
+                minimum=20,
+                maximum=100,
+            ),
+            short_term_market_prefetch_sector_n=parse_env_int(
+                os.getenv('SHORT_TERM_MARKET_PREFETCH_SECTOR_N'),
+                30,
+                field_name='SHORT_TERM_MARKET_PREFETCH_SECTOR_N',
+                minimum=8,
+                maximum=50,
+            ),
+            short_term_market_prefetch_spot=os.getenv(
+                'SHORT_TERM_MARKET_PREFETCH_SPOT', 'true'
+            ).lower() != 'false',
+            short_term_top_alerts=parse_env_int(
+                os.getenv('SHORT_TERM_TOP_ALERTS'),
+                10,
+                field_name='SHORT_TERM_TOP_ALERTS',
+                minimum=5,
+                maximum=30,
+            ),
+            short_term_agent_max_steps=parse_env_int(
+                os.getenv('SHORT_TERM_AGENT_MAX_STEPS'),
+                6,
+                field_name='SHORT_TERM_AGENT_MAX_STEPS',
+                minimum=2,
+                maximum=15,
+            ),
+            short_term_agent_timeout_s=parse_env_float(
+                os.getenv('SHORT_TERM_AGENT_TIMEOUT_S'),
+                120.0,
+                field_name='SHORT_TERM_AGENT_TIMEOUT_S',
+                minimum=30.0,
+            ),
+            short_term_agent_max_tokens=parse_env_int(
+                os.getenv('SHORT_TERM_AGENT_MAX_TOKENS'),
+                8192,
+                field_name='SHORT_TERM_AGENT_MAX_TOKENS',
+                minimum=1024,
+                maximum=32768,
+            ),
+            short_term_market_text_only_enabled=os.getenv(
+                'SHORT_TERM_MARKET_TEXT_ONLY_ENABLED', 'true'
+            ).lower() != 'false',
+            short_term_market_text_timeout_s=parse_env_float(
+                os.getenv('SHORT_TERM_MARKET_TEXT_TIMEOUT_S'),
+                480.0,
+                field_name='SHORT_TERM_MARKET_TEXT_TIMEOUT_S',
+                minimum=120.0,
+            ),
+            short_term_market_prefetch_external_review=os.getenv(
+                'SHORT_TERM_MARKET_PREFETCH_EXTERNAL_REVIEW', 'true'
+            ).lower() != 'false',
+            short_term_market_external_review_timeout_s=parse_env_float(
+                os.getenv('SHORT_TERM_MARKET_EXTERNAL_REVIEW_TIMEOUT_S'),
+                45.0,
+                field_name='SHORT_TERM_MARKET_EXTERNAL_REVIEW_TIMEOUT_S',
+                minimum=10.0,
+            ),
+            short_term_market_tool_batch_timeout_s=parse_env_float(
+                os.getenv('SHORT_TERM_MARKET_TOOL_BATCH_TIMEOUT_S'),
+                120.0,
+                field_name='SHORT_TERM_MARKET_TOOL_BATCH_TIMEOUT_S',
+                minimum=30.0,
+            ),
+            post_bar_news_analysis_enabled=os.getenv(
+                'POST_BAR_NEWS_ANALYSIS_ENABLED', 'true'
+            ).lower() != 'false',
+            post_bar_news_fetch_limit=parse_env_int(
+                os.getenv('POST_BAR_NEWS_FETCH_LIMIT'),
+                0,
+                field_name='POST_BAR_NEWS_FETCH_LIMIT',
+                minimum=0,
+                maximum=5000,
+            ),
+            ths_news_enrich_enabled=os.getenv(
+                'THS_NEWS_ENRICH_ENABLED', 'true'
+            ).lower() != 'false',
+            ths_news_lookback_hours=parse_env_int(
+                os.getenv('THS_NEWS_LOOKBACK_HOURS'),
+                48,
+                field_name='THS_NEWS_LOOKBACK_HOURS',
+                minimum=12,
+                maximum=168,
+            ),
+            ths_news_llm_enrich_enabled=os.getenv(
+                'THS_NEWS_LLM_ENRICH_ENABLED', 'true'
+            ).lower() != 'false',
+            ths_news_llm_enrich_max_tokens=parse_env_int(
+                os.getenv('THS_NEWS_LLM_ENRICH_MAX_TOKENS'),
+                1800,
+                field_name='THS_NEWS_LLM_ENRICH_MAX_TOKENS',
+                minimum=512,
+                maximum=8192,
+            ),
+            ths_news_llm_enrich_temperature=parse_env_float(
+                os.getenv('THS_NEWS_LLM_ENRICH_TEMPERATURE'),
+                0.2,
+                field_name='THS_NEWS_LLM_ENRICH_TEMPERATURE',
+                minimum=0.0,
+                maximum=1.0,
+            ),
+            short_term_practice_staged_enabled=os.getenv(
+                'SHORT_TERM_PRACTICE_STAGED_ENABLED', 'false'
+            ).lower() == 'true',
+            short_term_practice_staged_timeout_s=parse_env_float(
+                os.getenv('SHORT_TERM_PRACTICE_STAGED_TIMEOUT_S'),
+                900.0,
+                field_name='SHORT_TERM_PRACTICE_STAGED_TIMEOUT_S',
+                minimum=120.0,
+            ),
+            short_term_practice_staged_step_timeout_s=parse_env_float(
+                os.getenv('SHORT_TERM_PRACTICE_STAGED_STEP_TIMEOUT_S'),
+                180.0,
+                field_name='SHORT_TERM_PRACTICE_STAGED_STEP_TIMEOUT_S',
+                minimum=30.0,
+            ),
+            short_term_practice_staged_parallel=os.getenv(
+                'SHORT_TERM_PRACTICE_STAGED_PARALLEL', 'false'
+            ).lower() == 'true',
+            short_term_practice_validate_max_retries=parse_env_int(
+                os.getenv('SHORT_TERM_PRACTICE_VALIDATE_MAX_RETRIES'),
+                3,
+                field_name='SHORT_TERM_PRACTICE_VALIDATE_MAX_RETRIES',
+            ),
+            short_term_assistant_validate_retry=os.getenv(
+                'SHORT_TERM_ASSISTANT_VALIDATE_RETRY', 'true'
+            ).lower() != 'false',
+            short_term_cache_market=os.getenv(
+                'SHORT_TERM_CACHE_MARKET', 'true'
+            ).lower() != 'false',
+            short_term_cache_scores=os.getenv(
+                'SHORT_TERM_CACHE_SCORES', 'true'
+            ).lower() != 'false',
+            short_term_auto_lessons=os.getenv(
+                'SHORT_TERM_AUTO_LESSONS', 'true'
+            ).lower() != 'false',
+            short_term_lessons_llm_enabled=os.getenv(
+                'SHORT_TERM_LESSONS_LLM_ENABLED', 'true'
+            ).lower() != 'false',
+            short_term_lessons_max_tokens=parse_env_int(
+                os.getenv('SHORT_TERM_LESSONS_MAX_TOKENS'),
+                1200,
+                field_name='SHORT_TERM_LESSONS_MAX_TOKENS',
+                minimum=400,
+                maximum=4000,
+            ),
+            short_term_lessons_temperature=parse_env_float(
+                os.getenv('SHORT_TERM_LESSONS_TEMPERATURE'),
+                0.3,
+                field_name='SHORT_TERM_LESSONS_TEMPERATURE',
+                minimum=0.0,
+                maximum=1.0,
+            ),
+            short_term_strategy_adjust_enabled=os.getenv(
+                'SHORT_TERM_STRATEGY_ADJUST_ENABLED', 'true'
+            ).lower() != 'false',
+            short_term_strong_attack=parse_env_int(
+                os.getenv('SHORT_TERM_STRONG_ATTACK'),
+                72,
+                field_name='SHORT_TERM_STRONG_ATTACK',
+                minimum=70,
+                maximum=95,
+            ),
+            short_term_light_test=parse_env_int(
+                os.getenv('SHORT_TERM_LIGHT_TEST')
+                or os.getenv('SHORT_TERM_ALERT_THRESHOLD'),
+                52,
+                field_name='SHORT_TERM_LIGHT_TEST',
+                minimum=50,
+                maximum=90,
+            ),
+            short_term_observe=parse_env_int(
+                os.getenv('SHORT_TERM_OBSERVE'),
+                50,
+                field_name='SHORT_TERM_OBSERVE',
+                minimum=40,
+                maximum=70,
+            ),
+            short_term_alert_threshold=parse_env_int(
+                os.getenv('SHORT_TERM_LIGHT_TEST')
+                or os.getenv('SHORT_TERM_ALERT_THRESHOLD'),
+                52,
+                field_name='SHORT_TERM_ALERT_THRESHOLD',
+                minimum=50,
+                maximum=90,
+            ),
+            short_term_max_bomb_deduction=parse_env_float(
+                os.getenv('SHORT_TERM_MAX_BOMB_DEDUCTION')
+                or os.getenv('MAX_BOMB_DEDUCTION'),
+                5.0,
+                field_name='SHORT_TERM_MAX_BOMB_DEDUCTION',
+                minimum=0.0,
+            ),
+            short_term_capital_missing_default_score=parse_env_float(
+                os.getenv('SHORT_TERM_CAPITAL_MISSING_DEFAULT_SCORE')
+                or os.getenv('CAPITAL_MISSING_DEFAULT_SCORE'),
+                18.0,
+                field_name='SHORT_TERM_CAPITAL_MISSING_DEFAULT_SCORE',
+                minimum=0.0,
+            ),
+            short_term_llm_temperature=parse_env_float(
+                os.getenv('SHORT_TERM_LLM_TEMPERATURE'),
+                0.4,
+                field_name='SHORT_TERM_LLM_TEMPERATURE',
+                minimum=0.0,
+                maximum=1.0,
+            ),
+            short_term_funds_weight=parse_env_float(
+                os.getenv('SHORT_TERM_FUNDS_WEIGHT') or os.getenv('FUNDS_WEIGHT'),
+                40.0,
+                field_name='SHORT_TERM_FUNDS_WEIGHT',
+                minimum=0.0,
+            ),
+            short_term_emotion_weight=parse_env_float(
+                os.getenv('SHORT_TERM_EMOTION_WEIGHT') or os.getenv('EMOTION_WEIGHT'),
+                18.0,
+                field_name='SHORT_TERM_EMOTION_WEIGHT',
+                minimum=0.0,
+            ),
+            short_term_chip_weight=parse_env_float(
+                os.getenv('SHORT_TERM_CHIP_WEIGHT') or os.getenv('CHIP_WEIGHT'),
+                15.0,
+                field_name='SHORT_TERM_CHIP_WEIGHT',
+                minimum=0.0,
+            ),
+            short_term_technical_weight=parse_env_float(
+                os.getenv('SHORT_TERM_TECHNICAL_WEIGHT') or os.getenv('TECHNICAL_WEIGHT'),
+                20.0,
+                field_name='SHORT_TERM_TECHNICAL_WEIGHT',
+                minimum=0.0,
+            ),
+            short_term_catalyst_weight=parse_env_float(
+                os.getenv('SHORT_TERM_CATALYST_WEIGHT') or os.getenv('CATALYST_WEIGHT'),
+                7.0,
+                field_name='SHORT_TERM_CATALYST_WEIGHT',
+                minimum=0.0,
+            ),
+            short_term_risk_adjustment=os.getenv(
+                'SHORT_TERM_RISK_ADJUSTMENT', 'true'
+            ).lower() != 'false',
+            short_term_use_skill_fund_flow=os.getenv(
+                'SHORT_TERM_USE_SKILL_FUND_FLOW', 'true'
+            ).lower() != 'false',
+            short_term_use_akshare_fund_flow=os.getenv(
+                'SHORT_TERM_USE_AKSHARE_FUND_FLOW', 'true'
+            ).lower() != 'false',
+            short_term_data_first=os.getenv(
+                'SHORT_TERM_DATA_FIRST', 'true'
+            ).lower() != 'false',
             trading_day_check_enabled=os.getenv('TRADING_DAY_CHECK_ENABLED', 'true').lower() != 'false',
             webui_enabled=os.getenv('WEBUI_ENABLED', 'false').lower() == 'true',
             webui_host=os.getenv('WEBUI_HOST', '127.0.0.1'),
@@ -1832,6 +2414,64 @@ class Config:
                 'ENABLE_REALTIME_TECHNICAL_INDICATORS', 'true'
             ).lower() == 'true',
             enable_chip_distribution=os.getenv('ENABLE_CHIP_DISTRIBUTION', 'true').lower() == 'true',
+            chip_prefer_tushare=os.getenv('CHIP_PREFER_TUSHARE', 'true').lower() == 'true',
+            stock_memory_fundamental_timeout_seconds=parse_env_float(
+                os.getenv('STOCK_MEMORY_FUNDAMENTAL_TIMEOUT_SECONDS'),
+                STOCK_MEMORY_FUNDAMENTAL_TIMEOUT_SECONDS_DEFAULT,
+                field_name='STOCK_MEMORY_FUNDAMENTAL_TIMEOUT_SECONDS',
+                minimum=0.0,
+            ),
+            stock_memory_fundamental_fetch_timeout_seconds=parse_env_float(
+                os.getenv('STOCK_MEMORY_FUNDAMENTAL_FETCH_TIMEOUT_SECONDS'),
+                STOCK_MEMORY_FUNDAMENTAL_FETCH_TIMEOUT_SECONDS_DEFAULT,
+                field_name='STOCK_MEMORY_FUNDAMENTAL_FETCH_TIMEOUT_SECONDS',
+                minimum=0.0,
+            ),
+            stock_memory_akshare_news_fallback=os.getenv(
+                'STOCK_MEMORY_AKSHARE_NEWS_FALLBACK', 'true'
+            ).lower() == 'true',
+            ths_realtime_news_enabled=os.getenv(
+                'THS_REALTIME_NEWS_ENABLED', 'true'
+            ).lower() == 'true',
+            ths_realtime_news_auto_fetch=os.getenv(
+                'THS_REALTIME_NEWS_AUTO_FETCH', 'true'
+            ).lower() == 'true',
+            ths_realtime_news_max_items=parse_env_int(
+                os.getenv('THS_REALTIME_NEWS_MAX_ITEMS'),
+                800,
+                field_name='THS_REALTIME_NEWS_MAX_ITEMS',
+                minimum=100,
+            ),
+            ths_realtime_news_fetch_pages=parse_env_int(
+                os.getenv('THS_REALTIME_NEWS_FETCH_PAGES'),
+                2,
+                field_name='THS_REALTIME_NEWS_FETCH_PAGES',
+                minimum=1,
+            ),
+            ths_realtime_news_poll_pages=parse_env_int(
+                os.getenv('THS_REALTIME_NEWS_POLL_PAGES'),
+                1,
+                field_name='THS_REALTIME_NEWS_POLL_PAGES',
+                minimum=1,
+            ),
+            ths_realtime_news_stale_minutes=parse_env_float(
+                os.getenv('THS_REALTIME_NEWS_STALE_MINUTES'),
+                5.0,
+                field_name='THS_REALTIME_NEWS_STALE_MINUTES',
+                minimum=0.1,
+            ),
+            ths_realtime_news_background_poll=os.getenv(
+                'THS_REALTIME_NEWS_BACKGROUND_POLL', 'true'
+            ).lower() == 'true',
+            ths_realtime_news_poll_interval_seconds=parse_env_int(
+                os.getenv('THS_REALTIME_NEWS_POLL_INTERVAL_SECONDS'),
+                10,
+                field_name='THS_REALTIME_NEWS_POLL_INTERVAL_SECONDS',
+                minimum=5,
+            ),
+            ths_realtime_news_auto_on_short_term_review=os.getenv(
+                'THS_REALTIME_NEWS_AUTO_ON_SHORT_TERM_REVIEW', 'true'
+            ).lower() == 'true',
             # 东财接口补丁开关
             enable_eastmoney_patch=os.getenv('ENABLE_EASTMONEY_PATCH', 'false').lower() == 'true',
             # 实时行情数据源优先级：
@@ -2388,24 +3028,26 @@ class Config:
         """
         explicit = os.getenv('REALTIME_SOURCE_PRIORITY')
         default_priority = 'tencent,akshare_sina,efinance,akshare_em'
+        skill_on = os.getenv('EASTMONEY_SKILL_ENABLED', 'true').lower() != 'false'
 
         if explicit:
-            # User explicitly set priority, respect it
-            return explicit
+            priority = explicit
+        else:
+            tushare_token = os.getenv('TUSHARE_TOKEN', '').strip()
+            if tushare_token:
+                import logging
+                logger = logging.getLogger(__name__)
+                priority = f'tushare,{default_priority}'
+                logger.info(
+                    "TUSHARE_TOKEN detected, auto-injecting tushare into realtime priority: %s",
+                    priority,
+                )
+            else:
+                priority = default_priority
 
-        tushare_token = os.getenv('TUSHARE_TOKEN', '').strip()
-        if tushare_token:
-            # Token configured but no explicit priority override
-            # Prepend tushare so the paid source is tried first
-            import logging
-            logger = logging.getLogger(__name__)
-            resolved = f'tushare,{default_priority}'
-            logger.info(
-                f"TUSHARE_TOKEN detected, auto-injecting tushare into realtime priority: {resolved}"
-            )
-            return resolved
-
-        return default_priority
+        if skill_on and 'eastmoney_skill' not in priority.lower():
+            return f'eastmoney_skill,{priority}'
+        return priority
 
     @classmethod
     def reset_instance(cls) -> None:

@@ -713,6 +713,13 @@ class AnalysisTaskQueue:
 
             with self._data_lock:
                 task = self._tasks.get(task_id)
+                if task and task.progress < 100:
+                    task.progress = 99
+                    task.message = "任务收尾中"
+                    self._broadcast_event("task_progress", task.to_dict())
+
+            with self._data_lock:
+                task = self._tasks.get(task_id)
                 if task:
                     task.status = TaskStatus.COMPLETED
                     task.progress = 100

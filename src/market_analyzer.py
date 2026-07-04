@@ -34,7 +34,7 @@ _ENGLISH_SECTION_PATTERNS = {
     "sector_highlights": r"###\s*(?:4\.\s*)?(?:Sector Highlights|Sector/Theme Highlights)",
 }
 
-_CHINESE_SECTION_PATTERNS = {
+_CHINESE_SECTION_PATTERNS_LEGACY = {
     "market_summary": r"###\s*一、(?:盘面总览|市场总结)",
     "index_commentary": r"###\s*二、(?:指数结构|指数点评|主要指数)",
     "sector_highlights": r"###\s*三、(?:板块主线|热点解读|板块表现)",
@@ -58,7 +58,8 @@ class MarketIndex:
     volume: float = 0.0          # 成交量（手）
     amount: float = 0.0          # 成交额（元）
     amplitude: float = 0.0       # 振幅(%)
-    
+    volume_ratio: Optional[float] = None  # 量比（指数/个股行情源若提供）
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             'code': self.code,
@@ -339,7 +340,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                         prev_close=item['prev_close'],
                         volume=item['volume'],
                         amount=item['amount'],
-                        amplitude=item['amplitude']
+                        amplitude=item['amplitude'],
+                        volume_ratio=item.get('volume_ratio'),
                     )
                     indices.append(index)
 
@@ -498,40 +500,45 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         indices_block = self._build_indices_block(overview)
         sector_block = self._build_sector_block(overview)
         news_block = self._build_news_block(news or [])
-        patterns = (
-            _ENGLISH_SECTION_PATTERNS
-            if self._get_review_language() == "en"
-            else _CHINESE_SECTION_PATTERNS
-        )
+        if self._get_review_language() == "en":
+            patterns = _ENGLISH_SECTION_PATTERNS
+            if stats_block:
+                review = self._insert_after_section(
+                    review, patterns["market_summary"], stats_block
+                )
+            if indices_block:
+                review = self._insert_after_section(
+                    review, patterns["index_commentary"], indices_block
+                )
+            if sector_block:
+                review = self._insert_after_section(
+                    review, patterns["sector_highlights"], sector_block
+                )
+            if news_block and "news_catalysts" in patterns:
+                review = self._insert_after_section(
+                    review, patterns["news_catalysts"], news_block
+                )
+            return review
 
-        if stats_block:
-            review = self._insert_after_section(
-                review,
-                patterns["market_summary"],
-                stats_block,
-            )
+        from src.core.market_review_prompt_cn import CN_SECTION_PATTERNS
 
+        patterns = CN_SECTION_PATTERNS
         if indices_block:
             review = self._insert_after_section(
-                review,
-                patterns["index_commentary"],
-                indices_block,
+                review, patterns["index_panorama"], indices_block
             )
-
+        if stats_block:
+            review = self._insert_after_section(
+                review, patterns["market_sentiment"], stats_block
+            )
         if sector_block:
             review = self._insert_after_section(
-                review,
-                patterns["sector_highlights"],
-                sector_block,
+                review, patterns["sector_rotation"], sector_block
             )
-
-        if news_block and "news_catalysts" in patterns:
+        if news_block:
             review = self._insert_after_section(
-                review,
-                patterns["news_catalysts"],
-                news_block,
+                review, patterns["risk_outlook"], news_block
             )
-
         return review
 
     @staticmethod
@@ -1085,7 +1092,42 @@ Lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}"""
 Output the report content directly, no extra commentary.
 """
 
-        # A 股场景使用中文提示语
+        if self.region == "cn":
+            from src.core.market_review_prompt_cn import (
+                build_cn_market_review_prompt,
+                format_cn_core_indices_table,
+            )
+            from src.services.market_review_enrichment import (
+                build_cn_market_review_enrichment,
+            )
+
+            overview_stats = {
+                "up_count": overview.up_count,
+                "down_count": overview.down_count,
+                "flat_count": overview.flat_count,
+                "limit_up_count": overview.limit_up_count,
+                "limit_down_count": overview.limit_down_count,
+                "total_amount": overview.total_amount,
+                "median_change_pct": overview.median_change_pct,
+                "main_board_median_change_pct": overview.main_board_median_change_pct,
+            }
+            enrichment = build_cn_market_review_enrichment(
+                bar_date=overview.date,
+                overview_stats=overview_stats,
+            )
+            return build_cn_market_review_prompt(
+                date=overview.date,
+                market_scope=self._get_market_scope_name("zh"),
+                indices_table=format_cn_core_indices_table(overview.indices),
+                stats_block=stats_block,
+                sector_block=sector_block,
+                news_block=f"## 市场新闻\n{news_placeholder}",
+                enrichment_block=enrichment,
+                strategy_block=self._get_strategy_prompt_block(),
+                data_missing_hint=data_no_indices_hint,
+            )
+
+        # 港股等非 A 股中文复盘仍用原七段式
         return f"""你是一位专业的A/H/美股市场分析师，请根据以下数据生成一份结构化的{self._get_market_scope_name('zh')}大盘复盘报告。
 
 【重要】输出要求：
@@ -1093,10 +1135,6 @@ Output the report content directly, no extra commentary.
 - 禁止输出 JSON 格式
 - 禁止输出代码块
 - emoji 仅在标题处少量使用（每个标题最多1个）
-- 报告要像交易员盘后工作台：先给结论，再按数据表、主线、催化、计划展开
-- 不要重复列出已由系统注入的表格数据；正文负责解释表格背后的含义
-- 当下跌家数远超上涨家数、或全A/主板中位数为明显负值时，盘面结论必须为偏弱/防守，禁止用个别指数上涨描述为“偏暖/强势”
-- 描述主板走势时优先引用上证指数、深证成指及「主板个股中位数」，不要仅用科创50/创业板涨跌替代主板判断
 
 ---
 
@@ -1128,25 +1166,25 @@ Output the report content directly, no extra commentary.
 > 一句话给出今日市场状态、核心矛盾和明日优先观察方向。
 
 ### 一、盘面总览
-（2-3句话概括指数、涨跌家数、成交额和情绪温度，明确“强势/偏暖/震荡/偏弱”判断）
+（2-3句话概括指数、涨跌家数、成交额和情绪温度）
 
 ### 二、指数结构
-（{self._get_index_hint()}，说明谁在护盘、谁在拖累，以及关键支撑/压力）
+（{self._get_index_hint()}）
 
 ### 三、板块主线
-（分析领涨/领跌板块背后的逻辑、持续性和是否形成主线）
+（分析领涨/领跌板块背后的逻辑）
 
 ### 四、资金与情绪
-（解读成交额、涨跌停结构、市场宽度和风险偏好）
+（解读成交额、涨跌停结构、市场宽度）
 
 ### 五、消息催化
-（结合近三日新闻，提炼真正影响明日交易的催化或扰动）
+（结合新闻提炼催化或扰动）
 
 ### 六、明日交易计划
-（给出进攻/均衡/防守结论、仓位区间、关注方向、回避方向和一个触发失效条件）
+（进攻/均衡/防守、仓位、关注与回避方向）
 
 ### 七、风险提示
-（列出需要关注的风险点；最后补充“建议仅供参考，不构成投资建议”。）
+（风险点 + 建议仅供参考，不构成投资建议）
 
 ---
 

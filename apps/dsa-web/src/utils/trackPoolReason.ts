@@ -48,6 +48,12 @@ export function buildAnalysisEntryReason(
   return padReason(parts.join('；'));
 }
 
+/** 跟踪复盘页手动搜索入池时的默认理由草稿 */
+export function buildManualTrackPoolReason(stockCode: string, stockName?: string): string {
+  const label = (stockName || stockCode).trim() || stockCode;
+  return padReason(`手动跟踪 ${label}（${stockCode}），待结合盘面再定介入`);
+}
+
 /** 历史列表批量入池时的默认理由（按列表摘要字段） */
 export function buildHistoryEntryReason(item: HistoryItem): string {
   return buildAnalysisEntryReason(

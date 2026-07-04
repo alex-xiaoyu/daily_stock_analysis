@@ -164,6 +164,83 @@ def get_effective_trading_date(
         return fallback_date
 
 
+def get_session_trade_date(
+    market: str = "cn",
+    current_time: Optional[datetime] = None,
+) -> date:
+    """
+    当前所在交易日（盘中也为当日；休市日则回退到上一交易日）。
+
+    与 get_effective_trading_date 区别：收盘前 effective 仍是上一交易日，
+    本函数在交易日上午/午盘仍返回「今天」。
+    """
+    market_now = get_market_now(market, current_time=current_time)
+    local_date = market_now.date()
+
+    if not _XCALS_AVAILABLE:
+        d = local_date
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        return d
+
+    ex = MARKET_EXCHANGE.get(market or "")
+    if not ex:
+        return local_date
+
+    try:
+        cal = xcals.get_calendar(ex)
+        if cal.is_session(local_date):
+            return local_date
+        return cal.date_to_session(local_date, direction="previous").date()
+    except Exception as e:
+        logger.warning("get_session_trade_date fail-open: %s", e)
+        return local_date
+
+
+def is_cn_session_in_progress(current_time: Optional[datetime] = None) -> bool:
+    """A 股当日交易时段尚未收盘（含午盘），可用于盘中快照验证。"""
+    session = get_session_trade_date("cn", current_time=current_time)
+    effective = get_effective_trading_date("cn", current_time=current_time)
+    return session > effective
+
+
+def get_previous_trading_date(
+    market: str = "cn",
+    before_date: Optional[date] = None,
+) -> date:
+    """
+    给定日期（默认今日）之前的最近一个 A 股交易日。
+
+    用于每日选股次日验证：目标交易日 T 的昨收 = T 的前一交易日收盘。
+    """
+    if before_date is None:
+        before_date = get_effective_trading_date(market)
+
+    if not _XCALS_AVAILABLE:
+        d = before_date - timedelta(days=1)
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        return d
+
+    ex = MARKET_EXCHANGE.get(market)
+    if not ex:
+        d = before_date - timedelta(days=1)
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        return d
+
+    try:
+        cal = xcals.get_calendar(ex)
+        session = cal.date_to_session(before_date, direction="previous")
+        return cal.previous_session(session).date()
+    except Exception as e:
+        logger.warning("get_previous_trading_date fail-open: %s", e)
+        d = before_date - timedelta(days=1)
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        return d
+
+
 def get_next_trading_date(
     market: str = "cn",
     current_time: Optional[datetime] = None,

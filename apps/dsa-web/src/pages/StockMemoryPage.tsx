@@ -10,6 +10,7 @@ import { StockAutocomplete } from '../components/StockAutocomplete';
 import { AddToTrackPoolDialog } from '../components/trackPool/AddToTrackPoolDialog';
 import { StockMemoryReviewDashboard } from '../components/stockMemory/StockMemoryReviewDashboard';
 import type { StockMemoryDashboard, TrackPoolDialogTarget, TrackPoolItem } from '../types/analysis';
+import { buildManualTrackPoolReason } from '../utils/trackPoolReason';
 
 const POLL_INTERVAL_MS = 2500;
 const POLL_TIMEOUT_MS = 20 * 60 * 1000;
@@ -34,6 +35,7 @@ const StockMemoryPage: React.FC = () => {
   const [apiUnavailable, setApiUnavailable] = useState(false);
   const [addQuery, setAddQuery] = useState('');
   const [dialogTarget, setDialogTarget] = useState<TrackPoolDialogTarget | null>(null);
+  const [dialogDefaultReason, setDialogDefaultReason] = useState('');
   const [isAddingPool, setIsAddingPool] = useState(false);
   const [removeCode, setRemoveCode] = useState<string | null>(null);
   const [isRemoving, setIsRemoving] = useState(false);
@@ -175,7 +177,13 @@ const StockMemoryPage: React.FC = () => {
 
   const handleOpenAddDialog = useCallback(
     (code: string, name?: string) => {
-      setDialogTarget({ code, name: name || code });
+      const normalized = code.trim();
+      if (!normalized) {
+        return;
+      }
+      const displayName = (name || normalized).trim() || normalized;
+      setDialogTarget({ code: normalized, name: displayName });
+      setDialogDefaultReason(buildManualTrackPoolReason(normalized, displayName));
     },
     [],
   );
@@ -409,7 +417,7 @@ const StockMemoryPage: React.FC = () => {
         isOpen={dialogTarget !== null}
         pick={dialogTarget}
         trackLabel="手动添加"
-        defaultReason=""
+        defaultReason={dialogDefaultReason}
         isSubmitting={isAddingPool}
         onConfirm={(reason) => void handleConfirmAdd(reason)}
         onCancel={() => setDialogTarget(null)}

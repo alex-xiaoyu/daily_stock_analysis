@@ -90,6 +90,25 @@ export interface StockMemoryDashboard {
   live: boolean;
 }
 
+export interface TrackPoolAnalysisGapItem {
+  code: string;
+  name?: string | null;
+  status?: string | null;
+  source?: string | null;
+  reason?: string;
+  detail?: string;
+}
+
+export interface TrackPoolAnalysisGaps {
+  staleDays: number;
+  checkedAt?: string | null;
+  poolCount: number;
+  coveredCount: number;
+  missingCount: number;
+  missing: TrackPoolAnalysisGapItem[];
+  missingCodes: string[];
+}
+
 export interface TrackPoolItem {
   code: string;
   name?: string | null;

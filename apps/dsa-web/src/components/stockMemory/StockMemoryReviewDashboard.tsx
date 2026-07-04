@@ -43,6 +43,17 @@ function verdictIcon(verdict: string | null | undefined) {
   }
 }
 
+function factField(
+  facts: Record<string, unknown>,
+  snake: string,
+  camel: string,
+): unknown {
+  if (facts[camel] !== undefined && facts[camel] !== null) {
+    return facts[camel];
+  }
+  return facts[snake];
+}
+
 function formatPct(value: unknown): string {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
     return '—';
@@ -53,22 +64,40 @@ function formatPct(value: unknown): string {
 
 function StockCard({ item, bandPct }: { item: StockMemoryDashboardItem; bandPct: number }) {
   const facts = item.facts ?? {};
-  const verdict = typeof facts.systemVerdict === 'string' ? facts.systemVerdict : null;
+  const verdict =
+    typeof factField(facts, 'system_verdict', 'systemVerdict') === 'string'
+      ? (factField(facts, 'system_verdict', 'systemVerdict') as string)
+      : null;
+  const verdictLabelRaw = factField(facts, 'system_verdict_label', 'systemVerdictLabel');
   const verdictLabel =
-    (typeof facts.systemVerdictLabel === 'string' && facts.systemVerdictLabel) ||
+    (typeof verdictLabelRaw === 'string' && verdictLabelRaw) ||
     SUMMARY_LABELS[verdict ?? 'pending'] ||
     '待复盘';
-  const missing = Array.isArray(facts.missingData)
-    ? (facts.missingData as { key?: string; label?: string; detail?: string }[])
+  const missing = Array.isArray(factField(facts, 'missing_data', 'missingData'))
+    ? (factField(facts, 'missing_data', 'missingData') as {
+        key?: string;
+        label?: string;
+        detail?: string;
+      }[])
     : [];
-  const basis = Array.isArray(facts.judgmentBasis)
-    ? (facts.judgmentBasis as string[])
+  const basis = Array.isArray(factField(facts, 'judgment_basis', 'judgmentBasis'))
+    ? (factField(facts, 'judgment_basis', 'judgmentBasis') as string[])
+    : [];
+  const errorDiagnosis = Array.isArray(
+    factField(facts, 'error_diagnosis', 'errorDiagnosis'),
+  )
+    ? (factField(facts, 'error_diagnosis', 'errorDiagnosis') as {
+        title?: string;
+        detail?: string;
+      }[])
     : [];
   const evalObj =
     facts.evaluation && typeof facts.evaluation === 'object'
       ? (facts.evaluation as Record<string, unknown>)
       : null;
-  const directionExpected = evalObj?.directionExpected ?? facts.systemDirectionExpected;
+  const directionExpected =
+    evalObj?.directionExpected
+    ?? factField(facts, 'system_direction_expected', 'systemDirectionExpected');
   const directionLabels: Record<string, string> = { up: '看多', down: '看空', flat: '观望' };
 
   return (
@@ -103,7 +132,7 @@ function StockCard({ item, bandPct }: { item: StockMemoryDashboardItem; bandPct:
         <div className="rounded-lg border border-subtle bg-muted/20 px-2.5 py-2">
           <p className="text-[10px] uppercase tracking-wide text-secondary-text">今日涨跌</p>
           <p className="mt-0.5 font-mono text-sm text-foreground">
-            {formatPct(facts.todayPct)}
+            {formatPct(factField(facts, 'today_pct', 'todayPct'))}
           </p>
         </div>
         <div className="rounded-lg border border-subtle bg-muted/20 px-2.5 py-2">
@@ -120,15 +149,41 @@ function StockCard({ item, bandPct }: { item: StockMemoryDashboardItem; bandPct:
         </div>
       </div>
 
-      {(facts.yesterdayNextDayAction || facts.yesterdayOperationAdvice || facts.yesterdayTrendPrediction) ? (
+      {(factField(facts, 'yesterday_next_day_action', 'yesterdayNextDayAction')
+        || factField(facts, 'yesterday_operation_advice', 'yesterdayOperationAdvice')
+        || factField(facts, 'yesterday_trend_prediction', 'yesterdayTrendPrediction')) ? (
         <div className="mt-3 rounded-lg border border-subtle/80 bg-elevated/40 px-2.5 py-2">
           <p className="text-[10px] font-medium text-secondary-text">昨日预测摘要</p>
           <p className="mt-1 text-xs leading-relaxed text-foreground">
-            {[facts.yesterdayNextDayAction, facts.yesterdayOperationAdvice, facts.yesterdayTrendPrediction]
+            {[
+              factField(facts, 'yesterday_next_day_action', 'yesterdayNextDayAction'),
+              factField(facts, 'yesterday_operation_advice', 'yesterdayOperationAdvice'),
+              factField(facts, 'yesterday_trend_prediction', 'yesterdayTrendPrediction'),
+            ]
               .filter((v) => typeof v === 'string' && v.trim())
               .join(' · ')}
           </p>
         </div>
+      ) : null}
+
+      {errorDiagnosis.length > 0 ? (
+        <div className="mt-3 rounded-lg border border-danger/30 bg-danger/5 px-2.5 py-2">
+          <p className="text-xs font-medium text-danger">错因诊断（为什么预测有问题）</p>
+          <ol className="mt-1.5 list-decimal space-y-1.5 pl-4 text-xs leading-relaxed text-foreground">
+            {errorDiagnosis.map((row, idx) => (
+              <li key={`${item.code}-diag-${idx}`}>
+                <span className="font-medium">{row.title ?? '错因'}</span>
+                {row.detail ? (
+                  <span className="text-secondary-text"> — {row.detail}</span>
+                ) : null}
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : verdict && verdict !== 'correct' && verdict !== 'baseline' ? (
+        <p className="mt-3 text-xs text-warning">
+          尚无错因条目：请重新运行日复盘，或查看下方 Markdown 全文。
+        </p>
       ) : null}
 
       {basis.length > 0 ? (

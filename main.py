@@ -313,9 +313,82 @@ def parse_arguments() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        '--daily-picks-validate',
+        action='store_true',
+        help='仅回填每日选股历史记录的次日验证（不重新选股）',
+    )
+
+    parser.add_argument(
         '--stock-memory',
         action='store_true',
         help='运行跟踪池日复盘（昨日预测 vs 今日走势，更新档案）'
+    )
+
+    parser.add_argument(
+        '--short-term-review',
+        action='store_true',
+        help='短线复盘：先确保 data/short_term_stock_data 与大盘缓存，再评分与 LLM 推荐',
+    )
+
+    parser.add_argument(
+        '--generate-lessons',
+        action='store_true',
+        help='生成/补全策略教训并写入 knowledge/strategy_knowledge.json（可配合 --short-term-date）',
+    )
+
+    parser.add_argument(
+        '--generate-lessons-force',
+        action='store_true',
+        help='强制重新生成教训（覆盖同 signal/eval 日期的已有记录需先删库或改 force 逻辑）',
+    )
+
+    parser.add_argument(
+        '--show-strategy',
+        action='store_true',
+        help='显示当前动态策略参数（knowledge/strategy_knowledge.json · active_strategy）',
+    )
+
+    parser.add_argument(
+        '--show-adjustment-history',
+        action='store_true',
+        help='显示最近 10 条策略调整历史（knowledge/adjustment_history.json）',
+    )
+
+    parser.add_argument(
+        '--short-term-date',
+        type=str,
+        default=None,
+        help='行情基准日 YYYY-MM-DD（默认有效交易日；填昨日可复盘上一交易日大盘）',
+    )
+
+    parser.add_argument(
+        '--short-term-refresh',
+        action='store_true',
+        help='强制重新拉取大盘快照与评分（忽略本地缓存）',
+    )
+
+    parser.add_argument(
+        '--short-term-fetch-data',
+        action='store_true',
+        help='仅补全短线所需个股数据（skill 行情/资金流/HTML），不评分、不调 LLM',
+    )
+
+    parser.add_argument(
+        '--short-term-fetch-market',
+        action='store_true',
+        help='全量预拉大盘：涨跌统计+涨停池/热榜/板块+全市场现货，落盘到 data/short_term_market/',
+    )
+
+    parser.add_argument(
+        '--short-term-fetch-spot',
+        action='store_true',
+        help='仅补全全市场现货（*.spot.csv.gz），需已有当日大盘 JSON',
+    )
+
+    parser.add_argument(
+        '--fetch-ths-news',
+        action='store_true',
+        help='拉取同花顺 7×24 实时快讯并合并写入 data/ths_realtime_news.json',
     )
 
     parser.add_argument(
@@ -973,6 +1046,15 @@ def main() -> int:
             )
             return 0
 
+        # 模式1a: 仅次日验证回填
+        if getattr(args, 'daily_picks_validate', False):
+            from src.services.daily_picks_validation import validate_pending_daily_picks
+
+            logger.info("模式: 每日选股次日验证回填")
+            n = validate_pending_daily_picks()
+            logger.info("每日选股验证完成: 新回填 %d 个交易日", n)
+            return 0
+
         # 模式1b: 仅每日选股
         if getattr(args, 'daily_picks', False):
             from src.core.daily_picks import run_daily_picks, save_daily_picks_report
@@ -1033,6 +1115,162 @@ def main() -> int:
             _, analyzer, _ = build_market_review_runtime(config)
             path = daily_run(config, analyzer=analyzer)
             logger.info("跟踪池日报: %s", path)
+            if getattr(config, "short_term_agent_enabled", False):
+                try:
+                    from src.services.short_term_review import daily_run as short_term_daily_run
+
+                    # 数据优先：daily_run 内会 ensure 个股缓存；此处不再单独跑 LLM 报告
+                    st_path = short_term_daily_run(config)
+                    logger.info("短线复盘: %s", st_path)
+                except Exception as exc:
+                    logger.error("短线复盘失败: %s", exc)
+            return 0
+
+        if getattr(args, "short_term_fetch_data", False):
+            from src.services.short_term_review import fetch_short_term_stock_data
+
+            bar_date = getattr(args, "short_term_date", None)
+            refresh = getattr(args, "short_term_refresh", False)
+            data_dir = fetch_short_term_stock_data(
+                config,
+                bar_date=bar_date,
+                force_refresh=refresh,
+            )
+            logger.info("短线数据已缓存: %s", data_dir)
+            return 0
+
+        # 模式1c2a: 仅补全全市场现货
+        if getattr(args, "short_term_fetch_spot", False):
+            from src.core.trading_calendar import get_effective_trading_date
+            from src.services.short_term_market_cache import (
+                market_spot_csv_path,
+                refresh_spot_market_only,
+            )
+
+            bar_date = getattr(args, "short_term_date", None)
+            if not bar_date:
+                bar_date = get_effective_trading_date("cn").strftime("%Y-%m-%d")
+            logger.info("模式: 补全全市场现货 bar=%s", bar_date)
+            snap = refresh_spot_market_only(bar_date, config=config)
+            meta = snap.get("spot_market") or {}
+            logger.info(
+                "现货: %s（%s 行，来源 %s）",
+                market_spot_csv_path(bar_date),
+                meta.get("rows"),
+                meta.get("source"),
+            )
+            return 0
+
+        # 模式1c2: 全量大盘预拉取（后续复盘只读本地）
+        if getattr(args, "short_term_fetch_market", False):
+            from data_provider.base import DataFetcherManager
+            from src.core.trading_calendar import get_effective_trading_date
+            from src.services.short_term_market_cache import (
+                fetch_full_market_bundle,
+                market_snapshot_path,
+                market_spot_csv_path,
+            )
+
+            bar_date = getattr(args, "short_term_date", None)
+            if not bar_date:
+                bar_date = get_effective_trading_date("cn").strftime("%Y-%m-%d")
+            refresh = getattr(args, "short_term_refresh", False)
+            logger.info("模式: 短线全量大盘预拉取 bar=%s", bar_date)
+            snap = fetch_full_market_bundle(
+                DataFetcherManager(),
+                bar_date,
+                use_live_market_stats=True,
+                cache_enabled=True,
+            )
+            if refresh:
+                logger.info("已强制刷新全量大盘缓存")
+            logger.info("大盘 JSON: %s", market_snapshot_path(bar_date))
+            spot_meta = snap.get("spot_market") or {}
+            if spot_meta.get("rows"):
+                logger.info(
+                    "全市场现货: %s（%s 行，来源 %s）",
+                    market_spot_csv_path(bar_date),
+                    spot_meta.get("rows"),
+                    spot_meta.get("source"),
+                )
+            return 0
+
+        # 模式1d-3: 查看动态策略参数
+        if getattr(args, "show_strategy", False):
+            from src.modules.strategy_adjuster import format_strategy_display
+
+            print(format_strategy_display())
+            return 0
+
+        if getattr(args, "show_adjustment_history", False):
+            from src.modules.strategy_adjuster import format_adjustment_history_display
+
+            print(format_adjustment_history_display(limit=10))
+            return 0
+
+        if getattr(args, "fetch_ths_news", False):
+            from src.services.ths_realtime_news_store import run_fetch_and_store
+
+            cfg = config
+            pages = int(getattr(cfg, "ths_realtime_news_fetch_pages", 2))
+            max_items = int(getattr(cfg, "ths_realtime_news_max_items", 800))
+            store = run_fetch_and_store(max_pages=pages, max_items=max_items)
+            meta = store.get("fetch_meta") or {}
+            logger.info(
+                "同花顺快讯: 本次拉取 %s 条，库内共 %s 条 → data/ths_realtime_news.json",
+                meta.get("fetched_count"),
+                meta.get("total_count"),
+            )
+            return 0
+
+        # 模式1d-2: 策略教训（验证推荐表现 + LLM 入库）
+        if getattr(args, "generate_lessons", False):
+            from src.services.strategy_lessons import run_generate_lessons_cli
+
+            logger.info("模式: 生成策略教训 → knowledge/strategy_knowledge.json")
+            force = getattr(args, "generate_lessons_force", False)
+            bar_date = getattr(args, "short_term_date", None)
+            created = run_generate_lessons_cli(
+                bar_date=bar_date,
+                config=config,
+                force=force,
+            )
+            logger.info("策略教训: 本次写入 %s 条", len(created))
+            for item in created[-3:]:
+                logger.info(
+                    "  - %s | %s/%s | %s",
+                    item.get("date"),
+                    item.get("stage"),
+                    item.get("type"),
+                    (item.get("lesson") or "")[:80],
+                )
+            return 0
+
+        # 模式1d: 短线 Agent 日复盘
+        if getattr(args, "short_term_review", False):
+            from src.services.short_term_review import daily_run as short_term_daily_run
+
+            if (
+                not getattr(args, "force_run", False)
+                and getattr(config, "trading_day_check_enabled", True)
+            ):
+                from src.core.trading_calendar import get_open_markets_today, compute_effective_region as _compute_region
+
+                open_markets = get_open_markets_today()
+                if _compute_region("cn", open_markets) == "":
+                    logger.info("今日非 A 股交易日，跳过短线复盘。可使用 --force-run 强制执行。")
+                    return 0
+
+            logger.info("模式: 短线 Agent 日复盘")
+            bar_date = getattr(args, "short_term_date", None)
+            refresh = getattr(args, "short_term_refresh", False)
+            path = short_term_daily_run(
+                config,
+                bar_date=bar_date,
+                force_refresh_market=refresh,
+                force_refresh_scores=refresh,
+            )
+            logger.info("短线复盘报告: %s", path)
             return 0
 
         # 模式2: 定时任务模式
@@ -1058,6 +1296,15 @@ def main() -> int:
                 run_full_analysis(runtime_config, args, scheduled_stock_codes)
 
             background_tasks = []
+            if getattr(config, "ths_realtime_news_enabled", True) and getattr(
+                config, "ths_realtime_news_background_poll", True
+            ):
+                from src.services.ths_realtime_news_poller import (
+                    start_ths_realtime_news_poller,
+                )
+
+                start_ths_realtime_news_poller(config)
+
             if getattr(config, 'agent_event_monitor_enabled', False):
                 from src.services.alert_worker import AlertWorker
 

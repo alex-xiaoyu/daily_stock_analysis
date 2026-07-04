@@ -19,13 +19,37 @@ from data_provider.base import DataFetcherManager, normalize_stock_code
 from src.config import Config, get_config
 from src.core.trading_calendar import get_effective_trading_date, get_next_trading_date
 from src.services.daily_picks_fetch import unwrap_daily_dataframe
+from src.services.stock_memory_agent import run_stock_memory_agent_review
+from src.services.stock_memory_reflection import build_reflection_context
+from src.services.stock_reflection_agent import (
+    extract_reflection_lesson,
+    run_stock_reflection_agent_review,
+)
+from src.services.stock_memory_enrich import (
+    enrich_review_supplemental,
+    merge_enrichment_into_facts,
+)
+from src.services.stock_memory_diagnosis import merge_diagnosis_into_facts
 from src.services.stock_memory_evaluation import (
     VERDICT_BASELINE,
     build_judgment_basis,
     collect_missing_data,
+    resolve_today_pct,
     evaluate_daily_prediction,
     get_global_judgment_rules,
+    should_skip_stock_memory_llm,
 )
+
+_DEFAULT_STOCK_MEMORY_PROMPT = """你是跟踪池日复盘助手。输入为 JSON 事实包（含 system_verdict 机器判定，不得改判）。
+
+请输出 Markdown，包含：
+1. 数据完整性（对照 supplemental、missing_data、enrichment_gaps）
+2. 昨日预测 vs 今日实际
+3. 错因诊断（verdict 为 wrong / false_negative / false_positive 时）
+4. 明日行动计划（条件+价位，保守）
+5. 风险提示
+
+勿编造未出现在 JSON 中的行情数字。"""
 from src.stock_analyzer import StockTrendAnalyzer
 from src.storage import DatabaseManager
 from src.utils.data_processing import extract_next_day_action
@@ -378,7 +402,7 @@ def _load_prompt_template() -> str:
     path = _prompt_path()
     if path.exists():
         return path.read_text(encoding="utf-8")
-    return "请根据客观事实输出跟踪复盘报告。"
+    return _DEFAULT_STOCK_MEMORY_PROMPT
 
 
 def _parse_raw_result(raw: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -411,23 +435,13 @@ def _yesterday_analysis_record(
         rec_date = created.date() if hasattr(created, "date") else bar
         if rec_date < bar:
             candidates.append(rec)
-    if not candidates:
-        return records[0] if records else None
-    return candidates[0]
+    if candidates:
+        return candidates[0]
 
-
-def _daily_pct_from_df(df: Optional[pd.DataFrame]) -> Optional[float]:
-    if df is None or df.empty or len(df) < 2:
-        return None
-    work = df.sort_values("date")
-    close = pd.to_numeric(work["close"], errors="coerce")
-    if len(close) < 2:
-        return None
-    prev_c = float(close.iloc[-2])
-    last_c = float(close.iloc[-1])
-    if prev_c <= 0:
-        return None
-    return (last_c - prev_c) / prev_c * 100.0
+    # 当日多次全量分析：用次新一条作为「昨日预测」，避免永远落在 baseline
+    if len(records) >= 2:
+        return records[1]
+    return records[0] if records else None
 
 
 def _build_trend_summary(df: Optional[pd.DataFrame], code: str) -> Dict[str, Any]:
@@ -452,8 +466,10 @@ def build_stock_facts(
     *,
     fetcher: Optional[DataFetcherManager] = None,
     band_pct: float = 1.5,
+    config: Optional[Config] = None,
 ) -> Dict[str, Any]:
     """拉取行情并生成供 LLM / 落盘用的客观事实。"""
+    cfg = config or get_config()
     fetcher = fetcher or DataFetcherManager()
     code = normalize_stock_code(str(item.get("code") or ""))
     name = str(item.get("name") or code)
@@ -461,8 +477,44 @@ def build_stock_facts(
 
     raw = fetcher.get_daily_data(code, days=90)
     df = unwrap_daily_dataframe(raw)
-    today_pct = _daily_pct_from_df(df)
+    realtime_pct: Optional[float] = None
+    quote = None
+    try:
+        quote = fetcher.get_realtime_quote(code)
+        if quote is not None and quote.change_pct is not None:
+            realtime_pct = float(quote.change_pct)
+    except Exception as exc:
+        logger.debug("[StockMemory] 实时涨跌 %s: %s", code, exc)
+
+    today_pct, pct_meta = resolve_today_pct(
+        df, bar_date, realtime_change_pct=realtime_pct
+    )
     trend = _build_trend_summary(df, code)
+    tomorrow_open_plan: Dict[str, Any] = {}
+    try:
+        from src.services.daily_picks_action_plan import build_tomorrow_action_plan
+        from src.stock_analyzer import StockTrendAnalyzer
+
+        analysis = StockTrendAnalyzer().analyze(df, code)
+        track = (
+            "momentum"
+            if today_pct is not None and float(today_pct) >= 5.0
+            else "winrate"
+        )
+        plan = build_tomorrow_action_plan(
+            analysis,
+            df=df,
+            today_change_pct=float(today_pct or 0),
+            track=track,
+        )
+        tomorrow_open_plan = {
+            "track": track,
+            "table": plan.to_table_cell(),
+            "detail": plan.to_detail_block(code, name),
+            "ref_close": plan.ref_close,
+        }
+    except Exception as exc:
+        logger.debug("[StockMemory] 明日开盘纪律 %s: %s", code, exc)
 
     prev_rec = _yesterday_analysis_record(code, before_date=bar_date)
     next_action = None
@@ -500,6 +552,8 @@ def build_stock_facts(
         "bar_date": bar_date.isoformat(),
         "target_trade_date": get_next_trading_date("cn").isoformat(),
         "today_pct": today_pct,
+        "today_pct_source": pct_meta.get("source"),
+        "today_pct_kline_date": pct_meta.get("kline_last_date") or pct_meta.get("row_date"),
         "trend": trend,
         "yesterday_next_day_action": next_action,
         "yesterday_sentiment_score": sentiment,
@@ -511,18 +565,53 @@ def build_stock_facts(
         "system_direction_expected": eval_result.get("direction_expected"),
         "direction_correct": eval_result.get("direction_correct"),
         "profile_lessons": lessons[-3:],
+        "tomorrow_open_plan": tomorrow_open_plan,
     }
-    return augment_facts_for_ui(facts, eval_result)
+    if getattr(cfg, "stock_memory_reflection_mode", True):
+        realtime_snap: Dict[str, Any] = {}
+        if quote is not None:
+            realtime_snap = {
+                "price": quote.price,
+                "change_pct": quote.change_pct,
+                "volume_ratio": quote.volume_ratio,
+                "turnover_rate": quote.turnover_rate,
+            }
+        facts["reflection_context"] = build_reflection_context(
+            df,
+            bar_date=bar_date,
+            realtime=realtime_snap,
+            tail_n=int(getattr(cfg, "stock_memory_reflection_daily_bars", 15) or 15),
+        )
+        facts["profile_reflection_episodes"] = (profile.get("reflection_episodes") or [])[-5:]
+
+    enriched = augment_facts_for_ui(facts, eval_result, config=cfg)
+    enrich_on = getattr(cfg, "stock_memory_enrich_data", True)
+    enrich_news = getattr(cfg, "stock_memory_enrich_news", True)
+    if enrich_on or enrich_news:
+        try:
+            pack = enrich_review_supplemental(
+                code,
+                name,
+                fetcher=fetcher,
+                config=cfg,
+            )
+            enriched = merge_enrichment_into_facts(enriched, pack)
+        except Exception as exc:
+            logger.warning("[StockMemory] 补全数据失败 %s: %s", code, exc)
+    return enriched
 
 
 def augment_facts_for_ui(
     facts: Dict[str, Any],
     eval_result: Dict[str, Any],
+    *,
+    config: Optional[Config] = None,
 ) -> Dict[str, Any]:
     """补充 UI 所需的缺失项与判断依据。"""
+    cfg = config or get_config()
     enriched = dict(facts)
     enriched["evaluation"] = dict(eval_result)
-    enriched["missing_data"] = collect_missing_data(
+    missing = collect_missing_data(
         next_day_action=facts.get("yesterday_next_day_action"),
         operation_advice=facts.get("yesterday_operation_advice"),
         trend_prediction=facts.get("yesterday_trend_prediction"),
@@ -530,10 +619,28 @@ def augment_facts_for_ui(
         trend=facts.get("trend") or {},
         sentiment=facts.get("yesterday_sentiment_score"),
         verdict=eval_result.get("verdict"),
+        reflection_context=facts.get("reflection_context"),
     )
+    if getattr(cfg, "stock_memory_reflection_mode", True):
+        optional_keys = frozenset(
+            {"chip", "fundamental", "news_search", "capital_flow", "sentiment"}
+        )
+        missing = [
+            m
+            for m in missing
+            if isinstance(m, dict) and str(m.get("key")) not in optional_keys
+        ]
+    enriched["missing_data"] = missing
     enriched["judgment_basis"] = build_judgment_basis(
         eval_result,
         bar_date=str(facts.get("bar_date") or ""),
+        today_pct_source=facts.get("today_pct_source"),
+        today_pct_kline_date=facts.get("today_pct_kline_date"),
+    )
+    enriched = merge_diagnosis_into_facts(
+        enriched,
+        llm_section="",
+        eval_result=eval_result,
     )
     return enriched
 
@@ -617,7 +724,9 @@ def build_review_dashboard(
             review_status = "from_log"
         elif live:
             try:
-                facts = build_stock_facts(item, fetcher=fetcher, band_pct=band)
+                facts = build_stock_facts(
+                    item, fetcher=fetcher, band_pct=band, config=cfg
+                )
                 review_status = "live"
             except Exception as exc:
                 facts = {
@@ -666,7 +775,7 @@ def build_review_dashboard(
                     if p
                 ).strip(),
             }
-            facts = augment_facts_for_ui(facts, eval_stub)
+            facts = augment_facts_for_ui(facts, eval_stub, config=cfg)
 
         cards.append(
             {
@@ -697,6 +806,19 @@ def build_review_dashboard(
     }
 
 
+def _format_intraday_summary(facts: Dict[str, Any]) -> str:
+    rc = facts.get("reflection_context")
+    if not isinstance(rc, dict):
+        return ""
+    intra = rc.get("intraday_session")
+    if not isinstance(intra, dict):
+        return ""
+    return (
+        f"盘中: {intra.get('intraday_pattern', '—')} "
+        f"收{intra.get('close')} 振幅{intra.get('amplitude_pct')}%"
+    )
+
+
 def format_fallback_section(facts: Dict[str, Any]) -> str:
     """LLM 不可用时的结构化文本。"""
     code = facts.get("code", "")
@@ -709,6 +831,7 @@ def format_fallback_section(facts: Dict[str, Any]) -> str:
         str(facts.get("yesterday_next_day_action") or "无/首日"),
         "",
         "【今日实际走势】",
+        _format_intraday_summary(facts),
         f"涨跌幅: {facts.get('today_pct')}% ；趋势: {facts.get('trend')}",
         "",
         "【预测准确性】",
@@ -717,6 +840,16 @@ def format_fallback_section(facts: Dict[str, Any]) -> str:
         "【机器判定】",
         f"verdict={facts.get('system_verdict')} direction={facts.get('system_direction_expected')}",
     ]
+    diag = facts.get("error_diagnosis")
+    if isinstance(diag, list) and diag:
+        lines.extend(["", "【错因诊断】"])
+        for i, row in enumerate(diag, 1):
+            if isinstance(row, dict):
+                lines.append(
+                    f"{i}. {row.get('title', '错因')}：{row.get('detail', '')}"
+                )
+    elif str(facts.get("error_diagnosis_text") or "").strip():
+        lines.extend(["", "【错因诊断】", str(facts["error_diagnosis_text"])])
     return "\n".join(lines)
 
 
@@ -740,11 +873,19 @@ def load_stock_profile(code: str) -> Dict[str, Any]:
                 "preferred_entry_type": "",
             },
             "recent_lessons": [],
+            "reflection_episodes": [],
         }
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return {"code": code, "episodes": [], "stats": {}, "memory": {}, "recent_lessons": []}
+        return {
+            "code": code,
+            "episodes": [],
+            "stats": {},
+            "memory": {},
+            "recent_lessons": [],
+            "reflection_episodes": [],
+        }
 
 
 def save_stock_profile(code: str, profile: Dict[str, Any]) -> None:
@@ -789,12 +930,33 @@ def update_stock_profile_from_facts(
         profile["episodes"] = episodes[-60:]
 
     lessons = profile.setdefault("recent_lessons", [])
-    if verdict not in (VERDICT_BASELINE, "correct") and llm_section:
+    lesson_line = extract_reflection_lesson(llm_section) if llm_section else None
+    if lesson_line:
+        lessons.append(f"{episode['date']}: {lesson_line}")
+    elif verdict not in (VERDICT_BASELINE, "correct") and llm_section:
         snippet = llm_section[:200].replace("\n", " ")
         if snippet:
             lessons.append(f"{episode['date']}: {snippet}")
     if len(lessons) > 15:
         profile["recent_lessons"] = lessons[-15:]
+
+    rc = facts.get("reflection_context") if isinstance(facts.get("reflection_context"), dict) else {}
+    intraday = rc.get("intraday_session") if isinstance(rc.get("intraday_session"), dict) else {}
+    reflection_ep = {
+        "date": episode["date"],
+        "bar_date": facts.get("bar_date"),
+        "verdict": verdict,
+        "verdict_label": facts.get("system_verdict_label"),
+        "today_pct": facts.get("today_pct"),
+        "intraday_pattern": intraday.get("intraday_pattern"),
+        "prediction_summary": str(facts.get("yesterday_next_day_action") or "")[:400],
+        "lesson": lesson_line,
+        "reflection_excerpt": (llm_section or "")[:1500],
+    }
+    ref_eps = profile.setdefault("reflection_episodes", [])
+    ref_eps.append(reflection_ep)
+    if len(ref_eps) > 40:
+        profile["reflection_episodes"] = ref_eps[-40:]
 
     save_stock_profile(code, profile)
 
@@ -809,6 +971,32 @@ def _generate_llm_section(
     if not getattr(cfg, "stock_memory_use_llm", True):
         return format_fallback_section(facts)
 
+    skip_incomplete = getattr(cfg, "stock_memory_skip_llm_when_incomplete", True)
+    if skip_incomplete:
+        skip, reason = should_skip_stock_memory_llm(facts)
+        if skip:
+            logger.info(
+                "[StockMemory] %s 跳过 LLM: %s",
+                facts.get("code"),
+                reason,
+            )
+            section = format_fallback_section(facts)
+            return (
+                f"{section}\n\n"
+                f"> **未调用大模型**：{reason}。请补全全量分析或行情后重新运行日复盘。\n"
+            )
+
+    reflection_mode = getattr(cfg, "stock_memory_reflection_mode", True)
+    if reflection_mode and getattr(cfg, "stock_memory_reflection_agent_enabled", True):
+        reflection_text = run_stock_reflection_agent_review(facts, config=cfg)
+        if reflection_text:
+            return reflection_text
+
+    if getattr(cfg, "stock_memory_agent_enabled", False):
+        agent_text = run_stock_memory_agent_review(facts, config=cfg)
+        if agent_text:
+            return agent_text
+
     if analyzer is None:
         try:
             from src.analyzer import GeminiAnalyzer
@@ -820,7 +1008,7 @@ def _generate_llm_section(
 
     prompt = _load_prompt_template()
     payload = json.dumps(facts, ensure_ascii=False, indent=2)
-    full_prompt = f"{prompt}\n{payload}"
+    full_prompt = f"{prompt}\n\n```json\n{payload}\n```"
 
     try:
         text = analyzer.generate_text(full_prompt, max_tokens=1800, temperature=0.25)
@@ -843,6 +1031,7 @@ def daily_run(
     cfg = config or get_config()
     fetcher = fetcher or DataFetcherManager()
     band = float(getattr(cfg, "stock_memory_review_band_pct", 1.5))
+    skip_incomplete = getattr(cfg, "stock_memory_skip_llm_when_incomplete", True)
 
     pool = [
         p for p in load_track_pool()
@@ -872,8 +1061,31 @@ def daily_run(
             code = str(item.get("code", ""))
             logger.info("[StockMemory] 分析 %s", code)
             try:
-                facts = build_stock_facts(item, fetcher=fetcher, band_pct=band)
-                section = _generate_llm_section(facts, analyzer=analyzer, config=cfg)
+                facts = build_stock_facts(
+                    item, fetcher=fetcher, band_pct=band, config=cfg
+                )
+                llm_section = _generate_llm_section(
+                    facts, analyzer=analyzer, config=cfg
+                )
+                facts = merge_diagnosis_into_facts(
+                    facts,
+                    llm_section,
+                    eval_result=facts.get("evaluation"),
+                )
+                has_agent_diagnosis = "错因诊断" in (llm_section or "") or "## 4" in (
+                    llm_section or ""
+                )
+                appendix = format_fallback_section(facts)
+                if has_agent_diagnosis:
+                    section = llm_section
+                elif "【错因诊断】" in appendix:
+                    section = (
+                        f"{llm_section}\n\n---\n\n{appendix}"
+                        if (llm_section or "").strip()
+                        else appendix
+                    )
+                else:
+                    section = llm_section or appendix
                 update_stock_profile_from_facts(code, facts, llm_section=section)
                 update_track_pool_item(code, patch={"last_review_date": today})
                 review_items.append(
@@ -882,6 +1094,10 @@ def daily_run(
                         "name": facts.get("name"),
                         "facts": facts,
                         "report_excerpt": section[:800],
+                        "llm_skipped": bool(
+                            skip_incomplete
+                            and should_skip_stock_memory_llm(facts)[0]
+                        ),
                     }
                 )
                 sections.append(section)

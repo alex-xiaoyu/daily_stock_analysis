@@ -65,7 +65,12 @@ class LLMResponse:
     usage: Dict[str, Any] = field(default_factory=dict)       # token usage info
     provider: str = ""                     # which provider handled this call
     model: str = ""                        # full model name used (e.g. gemini/gemini-2.0-flash), for report meta
+    finish_reason: str = ""                # stop | length | tool_calls | ...
     raw: Any = None                        # raw provider response for debugging
+
+    @property
+    def truncated(self) -> bool:
+        return self.finish_reason in ("length", "max_tokens")
 
 
 # Models that auto-return reasoning_content; do NOT send extra_body (may cause 400).
@@ -271,6 +276,7 @@ class LLMToolAdapter:
         tools: List[dict],
         provider: Optional[str] = None,
         timeout: Optional[float] = None,
+        max_tokens: Optional[int] = None,
     ) -> LLMResponse:
         """Send messages + tool declarations to LLM, return normalized response.
 
@@ -283,7 +289,7 @@ class LLMToolAdapter:
         Returns:
             LLMResponse with either content (final answer) or tool_calls.
         """
-        return self.call_completion(messages, tools=tools, provider=provider, timeout=timeout)
+        return self.call_completion(messages, tools=tools, provider=provider, timeout=timeout, max_tokens=max_tokens)
 
     def call_text(
         self,
@@ -587,6 +593,7 @@ class LLMToolAdapter:
             }
 
         provider_name = model.split("/")[0] if "/" in model else model
+        finish_reason = str(getattr(choice, "finish_reason", "") or "")
         return LLMResponse(
             content=text_content,
             tool_calls=tool_calls,
@@ -594,5 +601,6 @@ class LLMToolAdapter:
             usage=usage,
             provider=provider_name,
             model=model,
+            finish_reason=finish_reason,
             raw=response,
         )

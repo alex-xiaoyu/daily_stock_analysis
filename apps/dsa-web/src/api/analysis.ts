@@ -14,6 +14,8 @@ import type {
   TrackPoolResponse,
   TrackPoolAddRequest,
   TrackPoolAddResponse,
+  TrackPoolAnalysisGaps,
+  BatchTaskAcceptedResponse,
   DailyPicksPicksResponse,
   MarketReviewAccepted,
   MarketReviewRequest,
@@ -193,6 +195,35 @@ export const analysisApi = {
     return toCamelCase<StockMemoryDashboard>(response.data);
   },
 
+  getTrackPoolAnalysisGaps: async (staleDays = 30): Promise<TrackPoolAnalysisGaps> => {
+    const response = await apiClient.get<Record<string, unknown>>(
+      '/api/v1/analysis/stock-memory/analysis-gaps',
+      { params: { stale_days: staleDays } },
+    );
+    return toCamelCase<TrackPoolAnalysisGaps>(response.data);
+  },
+
+  analyzeTrackPoolGaps: async (body: {
+    scope?: 'missing' | 'all';
+    staleDays?: number;
+    reportType?: string;
+    notify?: boolean;
+    forceRefresh?: boolean;
+  } = {}): Promise<BatchTaskAcceptedResponse> => {
+    const response = await apiClient.post<Record<string, unknown>>(
+      '/api/v1/analysis/stock-memory/analyze-gaps',
+      {
+        scope: body.scope ?? 'missing',
+        stale_days: body.staleDays ?? 30,
+        report_type: body.reportType ?? 'detailed',
+        notify: body.notify ?? false,
+        force_refresh: body.forceRefresh ?? true,
+      },
+      { validateStatus: (status) => status === 200 || status === 202 },
+    );
+    return toCamelCase<BatchTaskAcceptedResponse>(response.data);
+  },
+
   getTrackPool: async (): Promise<TrackPoolResponse> => {
     const response = await apiClient.get<Record<string, unknown>>(
       '/api/v1/analysis/stock-memory/track-pool'
@@ -208,17 +239,26 @@ export const analysisApi = {
   },
 
   addTrackPoolFromPick: async (body: TrackPoolAddRequest): Promise<TrackPoolAddResponse> => {
+    const code = body?.code?.trim();
+    const entryReason = body?.entryReason?.trim();
+    if (!code) {
+      throw new Error('缺少股票代码');
+    }
+    if (!entryReason) {
+      throw new Error('请填写入池理由（15–60 字）');
+    }
+    const payload = {
+      code,
+      name: (body.name ?? code).trim() || code,
+      entry_reason: entryReason,
+      source: body.source ?? 'daily_picks_manual',
+      target_price: body.targetPrice ?? null,
+      stop_loss_price: body.stopLossPrice ?? null,
+      expected_period: body.expectedPeriod ?? '短线3-8天',
+    };
     const response = await apiClient.post<Record<string, unknown>>(
       '/api/v1/analysis/stock-memory/track-pool/from-pick',
-      {
-        code: body.code,
-        name: body.name ?? body.code,
-        entry_reason: body.entryReason,
-        source: body.source ?? 'daily_picks_manual',
-        target_price: body.targetPrice ?? null,
-        stop_loss_price: body.stopLossPrice ?? null,
-        expected_period: body.expectedPeriod ?? '短线3-8天',
-      }
+      payload,
     );
     return toCamelCase<TrackPoolAddResponse>(response.data);
   },
@@ -278,6 +318,7 @@ export const analysisApi = {
     const baseUrl = apiClient.defaults.baseURL || '';
     return `${baseUrl}/api/v1/analysis/tasks/stream`;
   },
+
 };
 
 // ============ Custom Error Classes ============

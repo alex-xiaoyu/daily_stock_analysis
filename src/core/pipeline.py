@@ -452,15 +452,19 @@ class StockAnalysisPipeline:
 
             if total_results == 0:
                 from src.services.akshare_news_fallback import (
-                    build_akshare_intel_context,
-                    build_akshare_search_response,
                     is_ashare_stock_code,
                     persist_akshare_news_intel,
                 )
+                from src.services.stock_news_fallback import (
+                    build_stock_news_fallback_intel_context,
+                    build_stock_news_fallback_response,
+                )
 
                 if is_ashare_stock_code(code):
-                    fallback_response = build_akshare_search_response(code, stock_name)
-                    fallback_ctx = build_akshare_intel_context(
+                    fallback_response = build_stock_news_fallback_response(
+                        code, stock_name
+                    )
+                    fallback_ctx = build_stock_news_fallback_intel_context(
                         code,
                         stock_name,
                         response=fallback_response,
@@ -468,7 +472,7 @@ class StockAnalysisPipeline:
                     if fallback_ctx:
                         news_context = fallback_ctx
                         logger.info(
-                            "%s(%s) 在线搜索无结果，已使用 AkShare 东财新闻兜底",
+                            "%s(%s) 在线搜索无结果，已使用新闻兜底（THS/东财）",
                             stock_name,
                             code,
                         )
@@ -1033,18 +1037,25 @@ class StockAnalysisPipeline:
                             is_ashare_stock_code,
                             persist_akshare_news_intel,
                         )
+                        from src.services.stock_news_fallback import (
+                            build_stock_news_fallback_response,
+                        )
 
                         if is_ashare_stock_code(code):
+                            fb_response = build_stock_news_fallback_response(
+                                code, resolved_stock_name
+                            )
                             saved = persist_akshare_news_intel(
                                 self.db,
                                 code=code,
                                 name=resolved_stock_name,
                                 stock_name=resolved_stock_name,
                                 query_context=query_context,
+                                response=fb_response,
                             )
                             if saved:
                                 logger.info(
-                                    "[%s] Agent 模式: 在线搜索无结果，AkShare 新闻已入库 %s 条",
+                                    "[%s] Agent 模式: 在线搜索无结果，新闻兜底已入库 %s 条",
                                     code,
                                     saved,
                                 )

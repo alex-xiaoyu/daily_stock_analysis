@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { TrackPoolDialogTarget } from '../../types/analysis';
 
@@ -26,6 +26,12 @@ export const AddToTrackPoolDialog: React.FC<AddToTrackPoolDialogProps> = ({
   onCancel,
 }) => {
   const [reason, setReason] = useState(defaultReason);
+
+  useEffect(() => {
+    if (isOpen && pick) {
+      setReason(defaultReason);
+    }
+  }, [isOpen, pick?.code, defaultReason]);
 
   if (!isOpen || !pick) {
     return null;

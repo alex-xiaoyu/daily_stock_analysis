@@ -24,6 +24,10 @@ from src.services.daily_stock_selector import (
     run_daily_selection,
     take_top_picks,
 )
+from src.services.daily_picks_llm import (
+    is_daily_picks_llm_enabled,
+    run_daily_picks_llm_cross_check,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +36,29 @@ _CN_TZ = timezone(timedelta(hours=8))
 
 def get_next_trading_date_str() -> str:
     return get_next_trading_date("cn").strftime("%Y-%m-%d")
+
+
+def _tomorrow_playbook_section(
+    picks: Sequence[DailyPickCandidate],
+    momentum_picks: Optional[Sequence[DailyPickCandidate]] = None,
+) -> List[str]:
+    """逐只翌日开盘细则（相对昨收跳空）。"""
+    blocks: List[str] = []
+    for p in picks:
+        if getattr(p, "tomorrow_plan_detail", ""):
+            blocks.append(p.tomorrow_plan_detail)
+    for p in momentum_picks or []:
+        if getattr(p, "tomorrow_plan_detail", ""):
+            blocks.append(p.tomorrow_plan_detail)
+    if not blocks:
+        return []
+    return [
+        "### 三、明日开盘操作细则（逐只）",
+        "",
+        "> 跳空% = (开盘价 − 昨收) / 昨收 × 100。未达「可买」区间则**当日不交易**。",
+        "",
+        *blocks,
+    ]
 
 
 def _table_section(
@@ -51,10 +78,10 @@ def _table_section(
     if momentum:
         lines.extend(
             [
-                "> **强势观察**：当日涨幅≥4% 或乖离≥4% 的翌日跟踪名单，**禁止追涨**，仅作分歧/回踩计划。",
+                "> **强势观察**：当日大涨/高乖离标的的翌日**分歧买点**，须按表中跳空阈值执行，禁止空泛「观察」。",
                 "",
-                "| 序 | 代码 | 名称 | 今日涨跌 | 乖离MA5 | 量比 | 技术分 | 换手 | 逻辑摘要 | 风险 |",
-                "|---|------|------|----------|---------|------|--------|------|----------|------|",
+                "| 序 | 代码 | 名称 | 今日涨跌 | 乖离MA5 | 量比 | 技术分 | 换手 | 明日操作（昨收%） | 逻辑摘要 | 风险 |",
+                "|---|------|------|----------|---------|------|--------|------|-------------------|----------|------|",
             ]
         )
         for idx, pick in enumerate(picks, 1):
@@ -64,8 +91,8 @@ def _table_section(
             [
                 "> **保守推荐**：多头排列 + 低乖离 + 买入信号 + 宏观过滤，面向低吸/回踩。",
                 "",
-                "| 序 | 代码 | 名称 | 综合分 | 技术分 | 信号 | 乖离MA5 | 量比 | 今日涨跌 | 5日主力净流入 | 理由摘要 | 风险 | 参考介入 | 参考止损 |",
-                "|---|------|------|--------|--------|------|---------|------|----------|---------------|----------|------|----------|----------|",
+                "| 序 | 代码 | 名称 | 综合分 | 技术分 | 信号 | 乖离MA5 | 量比 | 今日涨跌 | 5日主力净流入 | 理由摘要 | 风险 | 明日操作（昨收%） | 止损 |",
+                "|---|------|------|--------|--------|------|---------|------|----------|---------------|----------|------|-------------------|------|",
             ]
         )
         for idx, pick in enumerate(picks, 1):
@@ -130,6 +157,10 @@ def build_daily_picks_markdown(
             )
         )
 
+    playbook = _tomorrow_playbook_section(picks, momentum_picks if dual else None)
+    if playbook:
+        lines.extend(playbook)
+
     if not picks and not (momentum_picks or []):
         lines.append(
             empty_note
@@ -141,10 +172,11 @@ def build_daily_picks_markdown(
         [
             "### 使用说明",
             "",
-            "1. **保守表** 对应 `winrate` 预设 + `.env` 阈值；技术分、乖离、板块与资金流从严。",
-            "2. **强势表** 收录当日放量/大涨标的，供翌日分歧或回踩计划，不等于买入信号。",
-            "3. **外围情绪** 参与弱市是否继续扫描；单票仓位仍建议 ≤ 总资金 1–2%。",
-            "4. 可选 `DAILY_PICKS_LLM_REVIEW=true` 做 LLM 补充点评（额外 Token）。",
+            "1. **保守表**：多头排列 + 低乖离；表中「明日操作」给出相对**昨收**的低开不买/可买/超预期/禁追阈值。",
+            "2. **强势表**：仅昨强股的**分歧低吸**预案；高开超过禁追线一律不做。",
+            "3. 第三节「逐只细则」为完整开盘纪律；勿仅写「观察」而不交易。",
+            "4. 单票仓位建议 ≤ 总资金 1–2%；弱市缩小可买区间、收紧止损。",
+            "5. 可选 `DAILY_PICKS_LLM_ENABLED` 模型复核，不得编造未提供的行情数字。",
             "",
         ]
     )
@@ -177,49 +209,51 @@ def _build_report_extras(
         lines.append(f"- 保守表 **{len(picks)}** 只，新晋 **{new_count}** 只")
     lines.extend(["", "### 历史复盘", ""])
     lines.extend(format_history_summary_lines())
+    try:
+        from src.services.daily_picks_validation import format_latest_outcome_detail_lines
+
+        lines.extend(format_latest_outcome_detail_lines())
+    except Exception:
+        pass
     lines.append("")
     return "\n".join(lines)
 
 
-def _maybe_llm_review(
-    picks: Sequence[DailyPickCandidate],
-    config: Config,
-    analyzer: Any = None,
+def _append_llm_cross_check(
     *,
-    momentum_picks: Optional[Sequence[DailyPickCandidate]] = None,
+    picks: Sequence[DailyPickCandidate],
+    momentum_picks: Optional[Sequence[DailyPickCandidate]],
+    filter_ctx: Any,
+    config: Config,
+    analyzer: Any,
+    global_note: str,
+    dual_stats: str,
+    date_str: str,
+    dual_winrate_pool: Optional[Sequence[DailyPickCandidate]] = None,
+    dual_momentum_pool: Optional[Sequence[DailyPickCandidate]] = None,
 ) -> str:
-    combined = list(picks) + list(momentum_picks or [])
-    if not combined or not getattr(config, "daily_picks_llm_review", False):
+    """规则表展示用 picks；交叉复核优先用更宽的规则通过池。"""
+    if not is_daily_picks_llm_enabled(config):
         return ""
-    if analyzer is None:
-        try:
-            from src.analyzer import GeminiAnalyzer
-
-            analyzer = GeminiAnalyzer()
-        except Exception as exc:
-            logger.warning("[每日选股] LLM 不可用，跳过二次点评: %s", exc)
-            return ""
-
-    bullets = []
-    for p in picks[:6]:
-        bullets.append(f"- [保守] {p.code} {p.name}: 分={p.signal_score}, 乖离={p.bias_ma5:+.1f}%")
-    for p in (momentum_picks or [])[:4]:
-        bullets.append(
-            f"- [强势] {p.code} {p.name}: 涨跌={p.today_change_pct:+.1f}%, 乖离={p.bias_ma5:+.1f}%"
-        )
-    prompt = (
-        "你是 A 股短线顾问。下方分为保守推荐与强势观察两表。\n"
-        "请用 Markdown 输出：1) 外围+A股环境下是否宜开仓；2) 保守表优先级；"
-        "3) 强势表仅一句话风险提示；4) 若不宜操作明确说观望。\n"
-        "禁止编造数据。\n\n" + "\n".join(bullets)
+    win_pool = list(dual_winrate_pool if dual_winrate_pool is not None else picks)
+    mom_pool = list(
+        dual_momentum_pool if dual_momentum_pool is not None else (momentum_picks or [])
     )
-    try:
-        text = analyzer.generate_text(prompt, max_tokens=1200, temperature=0.3)
-        if text and text.strip():
-            return f"\n\n### LLM 补充点评\n\n{text.strip()}\n"
-    except Exception as exc:
-        logger.warning("[每日选股] LLM 点评失败: %s", exc)
-    return ""
+    result = run_daily_picks_llm_cross_check(
+        winrate_picks=win_pool,
+        momentum_picks=mom_pool,
+        filter_ctx=filter_ctx,
+        global_note=global_note,
+        dual_stats=dual_stats,
+        date_str=date_str,
+        analyzer=analyzer,
+        config=config,
+    )
+    if result.used_llm:
+        logger.info("[每日选股] 模型交叉复核完成")
+    elif result.markdown:
+        logger.info("[每日选股] 模型交叉复核降级: %s", result.fallback_reason)
+    return result.markdown
 
 
 def run_daily_picks(
@@ -230,6 +264,16 @@ def run_daily_picks(
 ) -> Tuple[str, str]:
     """运行选股并返回 (Markdown 正文, 目标交易日 YYYY-MM-DD)。"""
     cfg = config or get_config()
+    if getattr(cfg, "daily_picks_auto_validate", True):
+        try:
+            from src.services.daily_picks_validation import validate_pending_daily_picks
+
+            n = validate_pending_daily_picks()
+            if n:
+                logger.info("[每日选股] 自动次日验证完成: %d 个交易日", n)
+        except Exception as exc:
+            logger.warning("[每日选股] 自动次日验证失败（不阻断选股）: %s", exc)
+
     filter_ctx = build_daily_picks_filter_context(cfg)
     gctx = getattr(filter_ctx, "global_ctx", None)
     date_str = (
@@ -242,6 +286,8 @@ def run_daily_picks(
 
     momentum_picks: Optional[List[DailyPickCandidate]] = None
     dual_stats = ""
+    dual_winrate_pool: Optional[List[DailyPickCandidate]] = None
+    dual_momentum_pool: Optional[List[DailyPickCandidate]] = None
 
     if getattr(cfg, "daily_picks_dual_table", True):
         dual: DailyPicksDualResult = run_dual_daily_selection(
@@ -253,6 +299,8 @@ def run_daily_picks(
         rt = filter_ctx.runtime or resolve_daily_picks_runtime(cfg)
         top_n = top_n if top_n is not None else rt.top_n
         mom_n = int(getattr(cfg, "daily_picks_momentum_top_n", 6))
+        dual_winrate_pool = list(dual.winrate)
+        dual_momentum_pool = list(dual.momentum)
         picks = take_top_picks(dual.winrate, top_n)
         momentum_picks = take_top_picks(dual.momentum, mom_n)
         dual_stats = (
@@ -267,6 +315,7 @@ def run_daily_picks(
         )
         rt = filter_ctx.runtime or resolve_daily_picks_runtime(cfg)
         top_n = top_n if top_n is not None else rt.top_n
+        dual_winrate_pool = list(all_candidates)
         picks = take_top_picks(all_candidates, top_n)
 
     universe_note = (
@@ -281,16 +330,22 @@ def run_daily_picks(
         momentum_picks=momentum_picks,
         dual_stats=dual_stats,
     )
+    body += _append_llm_cross_check(
+        picks=picks,
+        momentum_picks=momentum_picks,
+        filter_ctx=filter_ctx,
+        config=cfg,
+        analyzer=analyzer,
+        global_note=global_note,
+        dual_stats=dual_stats,
+        date_str=date_str,
+        dual_winrate_pool=dual_winrate_pool,
+        dual_momentum_pool=dual_momentum_pool,
+    )
     body += _build_report_extras(
         picks,
         filter_ctx,
         date_str=date_str,
-        momentum_picks=momentum_picks,
-    )
-    body += _maybe_llm_review(
-        picks,
-        cfg,
-        analyzer=analyzer,
         momentum_picks=momentum_picks,
     )
 
@@ -303,6 +358,8 @@ def run_daily_picks(
             "signal_score": p.signal_score,
             "inflow_5d": p.inflow_5d,
             "track": p.pick_track,
+            "ref_close": p.ref_close,
+            "today_change_pct": p.today_change_pct,
         }
         for p in picks
     ]
@@ -314,6 +371,8 @@ def run_daily_picks(
             "signal_score": p.signal_score,
             "inflow_5d": p.inflow_5d,
             "track": "momentum",
+            "ref_close": p.ref_close,
+            "today_change_pct": p.today_change_pct,
         }
         for p in (momentum_picks or [])
     ]

@@ -7,6 +7,7 @@ import SettingsPage from './pages/SettingsPage';
 import LoginPage from './pages/LoginPage';
 import NotFoundPage from './pages/NotFoundPage';
 import ChatPage from './pages/ChatPage';
+import ShortTermAgentPage from './pages/ShortTermAgentPage';
 import PortfolioPage from './pages/PortfolioPage';
 import DailyPicksPage from './pages/DailyPicksPage';
 import StockMemoryPage from './pages/StockMemoryPage';
@@ -66,6 +67,7 @@ const AppContent: React.FC = () => {
       <Route element={<Shell />}>
         <Route path="/" element={<HomePage />} />
         <Route path="/chat" element={<ChatPage />} />
+        <Route path="/short-term-agent" element={<ShortTermAgentPage />} />
         <Route path="/portfolio" element={<PortfolioPage />} />
         <Route path="/daily-picks" element={<DailyPicksPage />} />
         <Route path="/stock-memory" element={<StockMemoryPage />} />

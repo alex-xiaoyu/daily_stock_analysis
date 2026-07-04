@@ -334,9 +334,17 @@ class BaseFetcher(ABC):
         """
         return None
 
-    def get_hot_stocks(self, n: int = 10) -> Optional[List[Dict[str, Any]]]:
+    def get_hot_stocks(
+        self,
+        n: int = 10,
+        date: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
         """
         获取市场人气股榜。
+
+        Args:
+            n: 返回条数
+            date: 可选交易日，格式 YYYYMMDD
 
         Returns:
             List[Dict]: 人气股列表
@@ -516,6 +524,7 @@ class DataFetcherManager:
     """
 
     _DAILY_MARKET_FETCHER_SUPPORT = {
+        "AdataFetcher": {"cn"},
         "EfinanceFetcher": {"cn"},
         "AkshareFetcher": {"cn", "hk"},
         "TushareFetcher": {"cn", "hk"},
@@ -1011,6 +1020,18 @@ class DataFetcherManager:
         from .longbridge_fetcher import LongbridgeFetcher
         config = get_config()
         # 创建所有数据源实例（优先级在各 Fetcher 的 __init__ 中确定）
+        optional_core: List[BaseFetcher] = []
+        try:
+            from .adata_fetcher import AdataFetcher
+            from .adata_bridge import is_adata_available
+
+            if is_adata_available():
+                optional_core.append(AdataFetcher())
+            else:
+                logger.debug("[数据源初始化] 跳过 AdataFetcher（未安装 adata 或 ADATA_ENABLED=false）")
+        except Exception as exc:
+            logger.debug("[数据源初始化] 跳过 AdataFetcher: %s", exc)
+
         efinance = EfinanceFetcher()
         akshare = AkshareFetcher()
         pytdx = PytdxFetcher()      # 通达信数据源（可配 PYTDX_HOST/PYTDX_PORT）
@@ -1052,6 +1073,7 @@ class DataFetcherManager:
         self._ensure_concurrency_guards()
         with self._fetchers_lock:
             self._fetchers = [
+                *optional_core,
                 efinance,
                 akshare,
                 pytdx,
@@ -1428,6 +1450,16 @@ class DataFetcherManager:
                     fetcher = self._get_fetcher_by_name("TushareFetcher", capability="realtime_quote")
                     if fetcher is not None and hasattr(fetcher, 'get_realtime_quote'):
                         quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', raw_stock_code or stock_code)
+
+                elif source in ("eastmoney_skill", "em_skill", "stock_analyzer_skill"):
+                    try:
+                        from data_provider.eastmoney_skill_bridge import (
+                            get_realtime_quote_via_skill,
+                        )
+
+                        quote = get_realtime_quote_via_skill(stock_code)
+                    except Exception as exc:
+                        errors.append(f"eastmoney_skill: {exc}")
                 
                 if quote is not None and quote.has_basic_data():
                     if primary_quote is None:
@@ -1586,11 +1618,19 @@ class DataFetcherManager:
 
         circuit_breaker = get_chip_circuit_breaker()
 
-        # 直接遍历管理器已经按 priority 排好序的数据源列表
-        for fetcher in self._get_fetchers_snapshot():
-            # 只处理实现了筹码分布逻辑的数据源
-            if not hasattr(fetcher, 'get_chip_distribution'):
-                continue
+        chip_fetchers = [
+            f
+            for f in self._get_fetchers_snapshot()
+            if hasattr(f, "get_chip_distribution")
+        ]
+        prefer_tushare = getattr(config, "chip_prefer_tushare", True)
+        if prefer_tushare and len(chip_fetchers) > 1:
+            chip_fetchers = sorted(
+                chip_fetchers,
+                key=lambda f: 0 if f.name == "TushareFetcher" else 1,
+            )
+
+        for fetcher in chip_fetchers:
             
             fetcher_name = fetcher.name
             # 动态生成熔断器的 key，例如 "TushareFetcher" -> "tushare_chip"
@@ -2192,7 +2232,8 @@ class DataFetcherManager:
     def get_fundamental_context(
         self,
         stock_code: str,
-        budget_seconds: Optional[float] = None
+        budget_seconds: Optional[float] = None,
+        fetch_timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Aggregate fundamental blocks with fail-open semantics.
@@ -2219,7 +2260,10 @@ class DataFetcherManager:
             budget_seconds if budget_seconds is not None else config.fundamental_stage_timeout_seconds
         )
         stage_timeout = max(0.0, stage_timeout)
-        fetch_timeout = float(config.fundamental_fetch_timeout_seconds)
+        if fetch_timeout_seconds is not None:
+            fetch_timeout = float(fetch_timeout_seconds)
+        else:
+            fetch_timeout = float(config.fundamental_fetch_timeout_seconds)
         fetch_timeout = max(0.0, fetch_timeout)
 
         cache_ttl = int(config.fundamental_cache_ttl_seconds)
@@ -2744,12 +2788,16 @@ class DataFetcherManager:
             logger.warning(f"[概念排行] 所有数据源均失败，最终错误: {last_error}")
         return [], []
 
-    def get_hot_stocks(self, n: int = 10) -> List[Dict[str, Any]]:
+    def get_hot_stocks(
+        self,
+        n: int = 10,
+        date: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """获取市场人气股榜（自动切换数据源）。"""
         last_error = ""
         for fetcher in self._fetchers:
             try:
-                data = fetcher.get_hot_stocks(n)
+                data = fetcher.get_hot_stocks(n, date=date)
                 if data:
                     logger.info(f"[{fetcher.name}] 获取人气股成功")
                     return data[:n]

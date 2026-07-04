@@ -61,15 +61,10 @@ def _get_fetcher_manager():
 # DB-first history loader
 # ---------------------------------------------------------------------------
 def _history_code_candidates(stock_code: str) -> Tuple[List[str], str]:
-    from data_provider.base import canonical_stock_code, normalize_stock_code
+    from src.core.cn_index_codes import history_lookup_candidates
 
-    raw_code = str(stock_code or "").strip()
-    normalized_code = canonical_stock_code(normalize_stock_code(raw_code))
-    candidates: List[str] = []
-    for candidate in (canonical_stock_code(raw_code), normalized_code):
-        if candidate and candidate not in candidates:
-            candidates.append(candidate)
-    return candidates, normalized_code
+    candidates, canonical, _kind = history_lookup_candidates(stock_code)
+    return candidates, canonical
 
 
 def _coerce_bar_date(value: Any) -> date:
@@ -153,12 +148,41 @@ def load_history_df(
         required_records = max(min(days, _CACHE_MIN_RECORDS), 1)
         latest_date = max((_bar_date(bar) for bar in bars), default=date.min)
         if bars and latest_date >= end and len(bars) >= required_records:
-            df = pd.DataFrame([b.to_dict() for b in bars])
-            logger.debug(
-                "load_history_df(%s): %d bars from DB (requested %d)",
-                stock_code, len(df), days,
+            from src.core.cn_index_codes import (
+                classify_instrument,
+                is_plausible_index_close,
             )
-            return df, "db_cache"
+
+            df = pd.DataFrame([b.to_dict() for b in bars])
+            if classify_instrument(stock_code) == "index":
+                last_close = df.iloc[-1].get("close")
+                try:
+                    close_f = float(last_close)
+                except (TypeError, ValueError):
+                    close_f = 0.0
+                if not is_plausible_index_close(close_f):
+                    logger.warning(
+                        "load_history_df(%s): 指数缓存疑似个股污染 close=%s，改走网络",
+                        stock_code,
+                        last_close,
+                    )
+                    df = None
+                else:
+                    logger.debug(
+                        "load_history_df(%s): %d bars from DB (requested %d)",
+                        stock_code,
+                        len(df),
+                        days,
+                    )
+                    return df, "db_cache"
+            else:
+                logger.debug(
+                    "load_history_df(%s): %d bars from DB (requested %d)",
+                    stock_code,
+                    len(df),
+                    days,
+                )
+                return df, "db_cache"
     except Exception as e:
         logger.debug("load_history_df(%s): DB read failed: %s", stock_code, e)
 

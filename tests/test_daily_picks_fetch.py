@@ -28,9 +28,14 @@ def test_reuse_akshare_realtime_cache_hit():
     assert "代码" in out.columns
 
 
+@patch("src.services.daily_picks_fetch.fetch_a_share_spot_sina")
+@patch("src.services.daily_picks_fetch.fetch_a_share_spot_efinance")
 @patch("src.services.daily_picks_fetch.fetch_a_share_spot_em")
+@patch("src.services.daily_picks_fetch.fetch_a_share_spot_adata")
 @patch("src.services.daily_picks_fetch._load_spot_from_cache_or_prefetch")
-def test_fetch_market_uses_cache_loader_first(mock_cache, mock_em):
+def test_fetch_market_uses_cache_loader_first(
+    mock_cache, mock_adata, mock_em, mock_ef, mock_sina
+):
     cached = pd.DataFrame(
         {
             "代码": ["600519"],
@@ -45,6 +50,34 @@ def test_fetch_market_uses_cache_loader_first(mock_cache, mock_em):
     assert len(snap.df) == 1
     assert snap.source == "东财缓存"
     mock_em.assert_not_called()
+    mock_adata.assert_not_called()
+
+
+@patch("src.services.daily_picks_fetch.fetch_a_share_spot_sina")
+@patch("src.services.daily_picks_fetch.fetch_a_share_spot_efinance")
+@patch("src.services.daily_picks_fetch.fetch_a_share_spot_em")
+@patch("src.services.daily_picks_fetch.fetch_a_share_spot_adata")
+@patch("src.services.daily_picks_fetch._load_spot_from_cache_or_prefetch")
+def test_fetch_market_tries_adata_before_em(
+    mock_cache, mock_adata, mock_em, mock_ef, mock_sina
+):
+    mock_cache.side_effect = RuntimeError("no cache")
+    adata_df = pd.DataFrame(
+        {
+            "_code": ["600519"],
+            "_name": ["贵州茅台"],
+            "_pct": [1.0],
+            "_amount": [1e9],
+            "_turnover": [0.5],
+        }
+    )
+    mock_adata.return_value = adata_df
+    snap = mod.fetch_a_share_spot_market()
+    assert snap.source == "adata"
+    mock_adata.assert_called_once()
+    mock_em.assert_not_called()
+    mock_ef.assert_not_called()
+    mock_sina.assert_not_called()
 
 
 def test_validate_rejects_sina_degraded():

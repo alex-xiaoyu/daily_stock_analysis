@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "updated_at": "2026-05-29 23:30:00",
+  "master_selection_playbook": {
+    "id": "master_hot_money_v2",
+    "source": "2026主流顶级游资短线选票心法合集 v2.0",
+    "update_date": "2026-05-29",
+    "core_philosophy": "情绪周期为王，题材正宗为先，资金行为为验证，严格风控为底线",
+    "mandate_short": "情绪周期为最高优先级；退潮以低吸为主但须组合≥2种打法（接力/趋势/低吸/潜伏），禁止清一色低吸连板。每次推荐须说明大盘资金逻辑、板块驱动、选股特征、买点、风险。",
+    "masters_key_rules": {
+      "炒股养家": [
+        "只做龙头，不做杂毛",
+        "高潮期敢于空仓，连亏3天必须休息",
+        "得散户心者得天下",
+        "买在分歧，卖在一致，低吸为主"
+      ],
+      "Asking / 赵老哥系": [
+        "题材必须正宗且有辨识度",
+        "低位启动 + 放量 + 板块共振（至少3只涨停）",
+        "优先50-300亿流通市值活跃股",
+        "高潮期低吸分歧，退潮期极轻仓"
+      ]
+    },
+    "selection_system": {
+      "一级过滤": [
+        "主流热点 + 情绪共振 + 放量 + 低位/分歧"
+      ],
+      "加分项": [
+        "板块3只以上涨停",
+        "龙虎榜游资活跃",
+        "低位启动"
+      ],
+      "禁做": [
+        "高位纯接力",
+        "多次炸板",
+        "非主流题材"
+      ]
+    },
+    "stage_based_strategy": {
+      "退潮期": "低吸为主，允许少量前排分歧接力+趋势/潜伏；总仓≤5~8%",
+      "高潮期": "低吸为主，总仓≤15%",
+      "回暖期": "可加大低吸力度"
+    }
+  },
+  "lessons": [],
+  "active_strategy": {
+    "as_of": "2026-05-29 19:40:49",
+    "bar_date": "2026-05-29",
+    "phase": "divergence",
+    "phase_label": "退潮",
+    "participation_mode": "empty_or_minimal",
+    "params": {
+      "max_recommendations": 5,
+      "max_relay_in_pool": 0,
+      "prefer_low_absorb_ratio": 0.7,
+      "max_total_position_pct": 5,
+      "max_single_position_pct": 3,
+      "score_penalties": {}
+    },
+    "adjustments": [],
+    "referenced_lessons": [],
+    "lesson_rules_applied": [],
+    "explain": "阶段 退潮(divergence) · 模式 empty_or_minimal\n推荐上限 5 只 · 接力池上限 0 只\n低吸占比目标 70% · 总仓≤5%"
+  },
+  "adjustment_history": [
+    {
+      "as_of": "2026-05-29 19:40:49",
+      "bar_date": "2026-05-29",
+      "phase": "divergence",
+      "phase_label": "退潮",
+      "participation_mode": "empty_or_minimal",
+      "params": {
+        "max_recommendations": 5,
+        "max_relay_in_pool": 0,
+        "prefer_low_absorb_ratio": 0.7,
+        "max_total_position_pct": 5,
+        "max_single_position_pct": 3,
+        "score_penalties": {}
+      },
+      "adjustments": [],
+      "referenced_lessons": [],
+      "lesson_rules_applied": [],
+      "explain": "阶段 退潮(divergence) · 模式 empty_or_minimal\n推荐上限 5 只 · 接力池上限 0 只\n低吸占比目标 70% · 总仓≤5%"
+    }
+  ]
+}

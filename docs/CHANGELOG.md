@@ -9,6 +9,118 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] Analyzer `generate_text`/`_call_litellm` 与 Agent 对齐：备用模型短名经 `resolve_agent_router_model` 映射为 Router 别名，避免次日推荐等路径出现 `LLM Provider NOT provided`
+- [改进] 规则选股：流通市值上限默认 1800 亿；日涨跌以 spot 为准、K 线截止 bar_date；默认 bar_date 跑今日收盘 spot
+- [改进] 规则选股收紧默认阈值：成交额 ≥1 亿、日涨跌 -3%~+9%、5 日主力 ≥0.5 亿、20 日涨幅上限 50%、收盘 > MA5；报告规则条数 11
+- [新功能] 规则选股：`scripts/stock_screen.py` + `src/services/stock_screen.py`，读 `short_term_market` 全市场 spot，a-stock 补市值/量比/K线/5日主力，硬规则输出 `reports/stock_screen_*.md`（无 LLM，不影响 daily_picks/短线复盘）
+- [修复] 大盘指数：`sanitize_market_index_rows` 在腾讯实时点位正确、日线误匹配个股时不再整行标缺失；`compute_index_snapshot` 优先 a-stock-data 百度 K 线
+- [改进] vendor：`scripts/vendor/a_stock_data/upstream` 对齐 simonlin1212/a-stock-data SKILL，运行仍走 `AStockDataClient`
+- [改进] 极致复盘：修复 `ensure_short_term_market_cache` 函数内重复 import 导致预拉 UnboundLocalError；`market_facts` 就绪时默认无工具单次生成并预拉外部复盘检索，避免 step1 五工具并行超时；Agent 回退路径可配置工具批超时
+- [改进] 次日推荐新增“持续性主导”非打板约束：候选池增加 `trend_candidates`（非涨停趋势主池），`sector_pairs` 优先非涨停；append 质检强制每方向填写“持续性证据（资金/新闻/量价）”，且 6 票至少 4 票非涨停、不得全方向接力
+- [改进] 次日推荐个股深度：注入 T 日【个股档案】表（涨幅/连板/换手/板块内排序/同板块对比）；分票强制「T日走势」+ 理由须含池内数字；质检板块内对比与连板方向禁标低吸；sector_pairs 按连板/涨幅推荐前两名
+- [改进] 次日推荐锚定「信号日 T 收盘→T+1 早盘」：点击时预拉当日大盘缓存；注入 T 日涨停池涨跌幅/连板表；质检拦截「池内涨停却写大跌低吸」；归档仅匹配当日 effective 交易日
+- [改进] 次日推荐一键闭环：注入【涨停池参考价】表；质检仅比买点主价；失败自动对齐池价并重试最多 3 次；参考价优先用 leaders 而非全池脏数据
+- [改进] 次日推荐质检解析：支持表格行 `推荐票1|代码|名称`、方向级「买点/止损」票1/票2 行并入分票；修复止损段 lookahead 误匹配「方向1」标题
+- [改进] 次日推荐（复用归档）：聊天区只展示推荐段+质检；质检仅验推荐正文、过检后再 merge 八节落盘；不再把「次日推荐」误判为 deep_market；分票解析兼容无列表缩进/Unicode 连字符；同板块校验在 industry 缺失时跳过
+- [修复] 极致复盘质检：客观数据引用 `board_ladder` 名称（如「4板（粤电力A、合锻智能）」）不再误判；仍拦截括号内含 6 位代码或买卖暗示
+- [修复] Web 极致复盘：自动预拉当日 `data/short_term_market/{date}.json`（等同 `--short-term-fetch-market`）；归档键用 `effective_trading_date`，不再因 stale 回退日覆盖 `assistant_market_20260529.md` 等历史文件
+- [新功能] 小助手专用回测：AM（极致大盘情景/情绪/板块）与 AP（次日推荐逐票胜率）；未收盘写 pending，收盘后重跑填结果；`scripts/backtest_assistant_{market,practice,all}.py`
+- [修复] 次日推荐质检：买点价位提取忽略「量比≥0.9」等数字，避免与涨停池昨收误比导致假阳性 >15% 偏差
+- [改进] 次日推荐分票质检：6 票须各有一套理由/买点/止损；同方向两票须同板块；禁「联动」跨板块；买点价 vs 涨停池偏差 >15% 判失败；append 未引 enrich 标题判 error
+- [改进] 次日推荐 Prompt：`sector_pairs` 同板块成对候选 + 分票模板；Friday 资金流入 vs 周末 enrich 多空对撞注入 Prompt
+- [改进] THS 快讯入库 enrich：规则标注板块/多空/产业链/关联股；48h 汇总注入次日推荐；可选 LLM 兜底；质检未引新闻标题警告
+- [改进] 休市快讯注入：全量拉取（非仅 25 条）→ 按 Friday 板块分组 → 多空筛选后注入次日推荐；`POST_BAR_NEWS_ANALYSIS_ENABLED` 可关回 raw 列表
+- [改进] 次日推荐（智能体路）：注入休市/周末同花顺快讯；提示可结合新消息换方向；合并时剥离模型误贴八节；聊天只展示推荐段
+- [修复] 次日推荐默认恢复昨晚路径：关分步、有大盘归档时完整智能体只写推荐；大盘八节以 reports 里 md 为准（不再优先读 data 里旧 JSON）
+- [改进] 次日推荐分步流水线：plan 硬约束 6 码须在涨停池、名称程序校正；方向段模板化 + LLM 仅填买点 JSON；staged 走质检 retry、失败不写归档/不展示烂稿；聊天仅展示推荐段
+- [改进] 休市/周末消息面：bar_date 收盘后 THS 快讯注入 plan/买点 Prompt，报告头注明行情基准日与消息面截至时间
+- [修复] 429 限流：plan/方向阶段连续 2 次 429 快速失败，避免耗满 900s
+- [新功能] 次日推荐分步流水线：有 `assistant_market` 归档时 digest+票池 → 阶段1 定 3 方向/6 码 → 阶段2 写方向（默认串行）→ merge 八节；总超时默认 900s、单步 180s
+- [改进] 次日推荐：若当日已有 `assistant_market_*.md` 极致复盘，复用归档八节、Agent 仅生成「三、次日实战推荐」（保留个股工具核对），禁止重拉大盘/重写八节；无归档时仍走完整八节+推荐
+- [改进] 次日推荐恢复完整 Agent 路径（工具 + market_facts + 360s），practice_lite 默认关闭；practice 归档仍须质检通过
+- [改进] 次日推荐 lite：复用 assistant_market 极致复盘摘要（非整份八节）、专用短 System、无工具单次生成；前端文案与 lite 一致；practice 归档须质检通过且禁止 footer 误触发
+- [修复] Agent 备用模型：LITELLM_FALLBACK_MODELS 短名自动映射到 OpenRouter Router 别名（openai/ 前缀），避免 fallback 报 LLM Provider NOT provided
+- [改进] 板块新闻 `sector_news_drivers` 优先读同花顺 7×24 本地库（后台轮询），空板块再用东财快讯补全；财联社接口已下线不再主调
+- [修复] 大盘成交额环比：`market_turnover_history` 校验 `fetched_at` 与 `bar_date`；历史日改用沪深交易所股票类成交汇总，避免补抓缓存把当日 live 数据写入前一日导致环比≈0%
+- [新功能] 确定性极致复盘：`scripts/generate_assistant_market_report.py` 从 market_facts 生成八节并过质检归档；指数误匹配时 `apply_index_fallback` 兜底
+- [改进] Web 短线助手分析中状态：显著 loading 卡片、已用时/步骤/工具进度、深度任务耗时提示，避免误以为卡死
+- [修复] 极致复盘质检落地：修正上证误报正则；拦截成交额 15 亿级错误、变相荐股价位；认 **新闻驱动** 与【】两种标记；缺「资金真实意图/三种情景/外部观点」判失败；**质检未通过不再覆盖 assistant_market_*.md**
+- [修复] 短线助手 SSE 300s 误报超时 + 长 LLM 等待无心跳；工具名 `<|channel|>json` 污染导致调用失败；截断大盘稿未触发质检重试
+- [改进] OpenRouter 免费 fallback 链默认 gpt-oss-120b 优先；次日推荐分步 `SHORT_TERM_PRACTICE_STAGED_PARALLEL` 默认 false（串行 3 方向，降低 429）
+- [改进] OpenRouter 股票分析模型 fallback 链：gpt-oss-120b → gpt-oss-20b → DeepSeek → Qwen → Llama → Kimi（限流自动换下一个）；见 `.env.example` 与 `docs/short-term-agent.md`
+- [修复] 极致复盘误判：`禁止输出三、次日实战推荐` 不再触发 6 票荐股质检，仅走大盘八节质检
+- [新功能] 小助手产出后验：6码去重、涨停池名称校验、买点四要素计数；未通过自动重试一次并标注质检结果
+- [改进] 小助手选票纪律：禁止跨方向重复代码、禁止代码名称张冠李戴、强制方向标题格式
+- [改进] 小助手次日推荐：强制 2~4 实战方向、≥2 种打法（接力/趋势/低吸/潜伏），禁止清一色低吸连板；退潮仍严控总仓≤5~8%、单票≤3%
+- [修复] 短线助手「极致复盘」未识别为深度大盘任务（仅 180s 超时）+ OpenRouter 限流后只显示策略快照与空正文；识别词补全、超时提至 360s、限流/超时友好提示
+- [改进] 助手输出禁止逐条标注工具函数名；依据改在文末「依据说明」用业务来源
+- [修复] 短线助手大盘分析：`is_ultimate_market_query` 未定义导致 NameError，改用已导入的 `is_market_analysis_query`
+- [改进] 短线助手 System 写入胜率导向三原则 + 五层极致大盘流程（八节大纲）；大盘/推荐/仓位类问题默认走完整流程并注入 market_facts
+- [新功能] 大盘 `market_facts` 接入北向/全市场主力/散户资金流、板块资金排名、指数 MA 与支撑压力、涨停溢价率、`logic_seeds` 因果线索（`market_capital_flow_fetch` + digest v2）
+- [新功能] 极致大盘分析：`market_analysis_digest` 预计算指数多周期/成交额环比/连板梯队/情绪子阶段；`ULTIMATE_*` 十一节输出大纲；助手检测「极致/深度大盘」并提高步数/超时；Web 快捷「极致大盘分析」
+- [改进] 大盘分析强制执行三层模板（客观数据→逻辑因果→演化实战）：真源 `core_analysis_prompt.MANDATORY_MARKET_ANALYSIS_TEMPLATE_ZH`；九段复盘/短线助手/每日推荐同步；大盘类问题追加 user 层提醒
+- [改进] 短线助手注入 `market_facts` 结构化大盘包（指数/宽度/板块/连板，防指数个股混淆）；`core_analysis_prompt` 增加数据红线与高低切换/资金行为强制表述
+- [修复] 短线助手页左侧「对话历史」在桌面端被 CSS 隐藏导致找不到「新对话」；顶栏增加始终可见的「新对话」按钮
+- [修复] 大盘分析误用 `get_daily_history('000001')` 取到平安银行(~10元)非上证(~4000点)：新增 `get_market_facts` 工具、拦截裸 000001、对话注入 market_facts
+- [改进] 短线助手注入 `market_facts` 大盘事实包（指数/宽度/板块/连板，防指数个股混淆）；`core_analysis_prompt` 数据红线 + 高低切换/资金行为表述
+- [改进] 核心分析框架真源 `core_analysis_prompt.py`：八维思考链、板块/个股深度、数据→逻辑→策略、抖音口播、【依据】追溯；大盘复盘九段式 + Web 助手同步
+- [新功能] 同花顺 7×24 实时快讯：`news.10jqka.com.cn` JSON API 拉取并落盘 `data/ths_realtime_news.json`；默认后台每 10s 轮询（`THS_REALTIME_NEWS_POLL_INTERVAL_SECONDS`）；API/schedule 启动自动跑；`--fetch-ths-news` 仍可手动深拉（见 `docs/ths-realtime-news.md`）
+- [改进] Web 短线助手体验：首条回复自动附策略快照、6 个快捷指令、策略快照固定卡片、Markdown 回复规范
+- [新功能] Phase 3.2 策略可解释调整：`generate_explanation()`、报告 `## 策略调整说明`、`knowledge/adjustment_history.json`；助手注入 600 字动态策略摘要；`--show-adjustment-history`
+- [新功能] Phase 3.1 策略自适应：`src/modules/strategy_adjuster.py` 按知识库+胜率动态调整推荐上限/接力池/低吸占比/类型扣分；落盘 `active_strategy`；`--show-strategy`；复盘 LLM 前生效
+- [新功能] 策略知识库 Phase 2：`knowledge/strategy_knowledge.json` + `src/modules/knowledge_manager.py`；复盘后/`--generate-lessons` 验证昨日推荐并 LLM 写教训；短线助手每轮注入知识摘要（见 `docs/strategy-knowledge.md`）
+- [新功能] Web「短线助手」：`/short-term-agent` 多轮对话，读取本地复盘/胜率/情绪快照 + LLM 工具；API `/api/v1/short-term-agent/chat/stream`（会话前缀 `st-agent:`）
+- [修复] `compare_winrate` 按 **eval_date（验证交易日）** 对齐 DP/ST；ST 用报告基准日→下一交易日验证；未收盘日胜率显示 `-`
+- [改进] 短线推荐只数按情绪：冰点/退潮最多 5、高潮 7、主升 10（`SHORT_TERM_MAX_RECO_*` 可配）
+- [修复] 短线复盘 LLM 上下文压缩（精简 skill/HTML、裁剪 track_pool），避免 128k 模型超限导致无推荐表；`compare_winrate` 从报告提取最多 10 只（与推荐表一致）
+- [修复] 小助手大盘指数日涨跌幅优先对齐 period_returns.vs_prev_day_pct，避免 LLM 把创业板指 5日涨幅误填为上证日涨
+- [改进] A股短线选票核心策略系统 v2：情绪阈值对齐（涨停<50冰点、80~150发酵、>100高潮、退潮断层）；接力/低吸双打法+高潮最多3只；mandatory/bonus 过滤器；LLM 表增「打法」列与 review_log 验证节；Skill 与 `trading_framework` v2.0
+- [改进] 短线高胜率框架喂入 Agent：情绪周期参与模式（冰点/退潮空仓、高潮降仓）、多维过滤、四策略与 -1.5%/+8% 风控；`trading_framework` 写入 LLM 上下文；Skill `.claude/skills/short-term-trading/SKILL.md`
+- [改进] AKShare 桥接接入短线主链路：`data_provider/akshare_repo_bridge` 在 skill/zjlx 失败时用 `stock_individual_fund_flow` 补主力净比；筹码在 Tushare/东财失败后 fallback `stock_cyq_em`；移除首页 AKShare 测试面板与临时 API
+- [修复] 短线个股预拉：所有候选落盘筹码；`ensure_short_term_stock_data` 在跟踪池就绪时仍补涨停/热榜缺筹码；评分优先读 `short_term_stock_data` 缓存，减少「筹码缺失」与 Tushare 连环限频
+- [改进] 短线复盘 Prompt 改为「今日大盘总结 + 明日推荐个股 + 明天操作纪律」三段式；显式优先保障情绪、资金、技术、筹码、板块、个股基本信息 6 类数据
+- [改进] 短线复盘默认纳入热榜前 20（优先同花顺，失败回退东方财富/雪球，`SHORT_TERM_HOT_STOCKS_N=20`）；候选池、LLM 上下文与报告附录统一展示热榜明细
+- [改进] 短线默认参数调整：`SHORT_TERM_LIGHT_TEST=52`、`SHORT_TERM_STRONG_ATTACK=72`、`SHORT_TERM_MAX_BOMB_DEDUCTION=5`、`SHORT_TERM_CAPITAL_MISSING_DEFAULT_SCORE=18`、`SHORT_TERM_LLM_TEMPERATURE=0.4`
+- [改进] 短线评分支持权重配置：`FUNDS_WEIGHT=40`、`EMOTION_WEIGHT=18`、`CHIP_WEIGHT=15`、`TECHNICAL_WEIGHT=20`、`CATALYST_WEIGHT=7`，运行时自动归一到 100 分
+- [改进] 短线 LLM 新增程序兜底：若无标的达到轻仓试错线，只允许输出 1-3 只相对最强观察票，并禁止“适度加仓”类激进措辞
+- [改进] 短线大盘支持全量预拉：`--short-term-fetch-market` 落盘涨停池/热榜/板块 + 全市场现货（`*.spot.csv.gz`）；复盘阶段只读本地切片，不再重复打外网
+- [改进] 全市场现货补拉命令 `--short-term-fetch-spot`；腾讯批量路径代码表优先 Tushare，规避 AkShare 北交所接口被 reset
+- [改进] 短线 LLM 候选池新增“趋势票 / 接力票 / 低吸票 / 补涨票”分桶，并在可选票型足够时强制至少混合两种票型，避免推荐表清一色连板票
+- [改进] 短线 `趋势票` 归类改为必须有客观市场确认，不能仅因处于用户跟踪池/持仓语境就被写成趋势票；补充“低吸票 / 补涨票占优”样本测试
+- [改进] 短线复盘默认开启筹码评分（`SHORT_TERM_ENRICH_CHIP=true`）；按获利盘与 90% 集中度计分，关闭时仍为中性默认分
+- [改进] 短线评分阈值与扣分：`SHORT_TERM_STRONG_ATTACK`/`LIGHT_TEST`/`OBSERVE`、`SHORT_TERM_MAX_BOMB_DEDUCTION=5`、`SHORT_TERM_CAPITAL_MISSING_DEFAULT_SCORE=18`；LLM Prompt 在高炸板日强制保守表达
+- [修复] 短线 LLM 次日推荐：`skill_data_for_llm` 精简 HTML 正文预览，避免跟踪池全页 HTML 撑爆上下文
+- [改进] 短线默认数据优先（`SHORT_TERM_DATA_FIRST`）：`--short-term-review` 先 ensure 大盘+个股缓存再评分；跟踪池数据不齐则跳过 LLM 推荐
+- [新功能] `--short-term-fetch-data`：仅补全短线个股 skill 数据至 `data/short_term_stock_data/{基准日}/`；`--short-term-review` 评分与 LLM 次日推荐读该缓存
+- [改进] 东财 HTML 默认全量抓取（`EASTMONEY_SKILL_HTML_PAGES=all`：行情/zjlx/F10/新闻/研报/公告/数据中心/股吧）；复盘 Agent 优先读 `skill_data.html_pages`，不再依赖用户补充网页信息
+- [改进] stock-analyzer-skill 数据层：`fetch_skill_complete_data` 对齐上游全量行情+zjlx 资金流（市值/涨跌停/超大单/5日10日）；`EASTMONEY_SKILL_COMPLETE_DATA` 默认 enrich 先走此路径
+- [改进] 东财 skill 桥默认 Playwright 打开 HTML（`EASTMONEY_SKILL_USE_HTML`）：zjlx 主力净比、quote 行情页；API 失败时 enrich/短线自动 fallback；见 `data_provider/eastmoney_skill_pages.py`
+- [改进] 短线评分默认走 stock-analyzer-skill 东财 zjlx 页主力净比（`SHORT_TERM_USE_SKILL_FUND_FLOW`）；Playwright 未安装时 fallback 原资金流
+- [改进] 短线 Agent：实战版 LLM Prompt（情绪风险置顶、跟踪池全表推荐）；`SHORT_TERM_ALERT_THRESHOLD=65`、`SHORT_TERM_RISK_ADJUSTMENT` 高炸板自动扣分
+- [改进] 短线 Agent：大盘快照与评分按交易日落盘（`data/short_term_market/`、`data/short_term_scores/`），默认复用缓存；`--short-term-refresh` 强制重拉
+- [新功能] 短线 Agent：`--short-term-review` 四层复盘（情绪周期、连板梯队、共振评分、review_log 归因）；`SHORT_TERM_AGENT_ENABLED` 可在 `--stock-memory` 后自动跟跑；见 `docs/short-term-agent.md`
+- [修复] 每日选股验证：`ref_close` 优先取目标交易日上一根 K 线收盘价，避免 T-1 盘中生成候选时沿用 T-2 昨收导致跳空分档全错；回填 `low_gap_pct`（盘中最低相对昨收）
+- [改进] 每日选股验证支持盘中快照：`outcome.status=partial` 用实时价对比，收盘后自动升级为 `complete`
+- [新功能] 每日选股次日自动验证：目标交易日收盘后回填 `daily_picks_history.json` 的 `outcome`（跳空纪律、收盘涨跌、可交易日内收益）；`--daily-picks-validate` / `DAILY_PICKS_AUTO_VALIDATE`
+- [修复] 跟踪复盘今日涨跌幅：须对齐基准日 K 线当日 `pct_chg`，禁止在当日 K 未入库时用「最后两根 K 线」盲算导致涨幅与判定全错
+- [改进] 跟踪复盘补数：SearXNG 失败后东财新闻兜底；复盘专用基本面超时；筹码优先 Tushare、MiniRacer 不可用时跳过东财筹码重试
+- [新功能] 反思复盘 Agent：`reflection_context`（日 K + 盘中结构）驱动错因诊断；`reflection_episodes` 档案；默认关闭复盘基本面/筹码补数
+
+- [改进] 首页：工具栏常驻「跟踪池全部分析」；缺口黄条保留「一键分析未覆盖」；`analyze-gaps` 支持 `scope=all|missing`（需重启 API 服务后生效）
+- [修复] 未注册 API 的 POST 在托管前端时误返回 405；统一为 404 JSON，并去除重复的 `analyze-pool` 路由定义
+- [改进] 跟踪复盘：错因诊断写入 facts.error_diagnosis，Web 卡片显性展示；Agent/程序双通道，避免只有「对/错」标签
+- [改进] 每日选股与跟踪复盘：逐只「明日操作/开盘纪律」含相对昨收低开不买/可买/超预期/禁追；反思 Agent 禁止空泛「观察」
+- [改进] 明确 skill 数据层与 DSA 逻辑层：`stock_analyzer_skill_data` + 复盘 enrich 优先 skill 拉数，打分/反思仍在本仓库
+- [新功能] 接入 stock-analyzer-skill：vendored `fetch_stock.py` 子进程优先，内联 API 仅 fallback；`eastmoney_skill` 实时行情与可选 zjlx 资金流
+- [新功能] 东财网页搜索兜底（`data_provider/eastmoney_web`）；Tushare moneyflow 兜底主力净流入/净比；A 股异动偏离值接入跟踪复盘 `reflection_context`
+- [修复] 每日选股：东财/新浪全市场现货不可用时，用 AkShare 代码表 + 腾讯批量行情构建候选池（`DAILY_PICKS_SPOT_TENCENT_BATCH`）
+- [改进] 每日选股全市场现货：adata 优先于东财；adata 代码表支持新浪/Tushare 兜底；熔断冷却可读 `CIRCUIT_BREAKER_COOLDOWN`
+- [改进] LLM 调用：`Router num_retries` 提至 4；直连 fallback 支持 `LLM_REQUEST_TIMEOUT`（默认 180s）
+- [改进] 跟踪复盘：数据不全（首日/缺预测/缺涨跌）默认跳过 LLM；同日多次分析取次新一条作「昨日预测」
+- [改进] 每日选股：全市场现货降级时跳过 LLM 交叉复核（`DAILY_PICKS_LLM_REQUIRE_COMPLETE_DATA`）
+
+- [新功能] 接入 adata 第三数据源：日 K failover（AdataFetcher）、每日选股现货链 adata 分批、主力流 AkShare 失败时 adata fallback；基本面 bundle 增加北向持股（AkShare stock_hsgt_*）
+- [改进] 跟踪复盘混合补数：默认程序拉实时/主力/筹码/基本面/新闻（`STOCK_MEMORY_ENRICH_DATA`）；可选 Agent 工具循环写段落（`STOCK_MEMORY_AGENT_ENABLED`），机器 verdict 仍不可改判
 - [新功能] 首页历史列表支持「全部」勾选后一键「删除全部」「加入跟踪池」（按已加载记录去重入池、自动生成入池理由）
 - [新功能] 跟踪复盘 Web 可视化：`GET stock-memory/dashboard` 展示机器判定、判断依据与缺失数据；复盘页分区「可视化 / 完整报告」
 - [修复] 每日选股现货表列名兼容 `_code`/`代码`/`股票代码` 等别名，全市场失败降级自选股时不再报 `'code'` KeyError
@@ -18,6 +130,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [修复] 每日选股兼容新浪现货（无换手率列）：缺列时跳过换手率过滤，仍按成交额构建候选池
 - [改进] 每日选股全市场现货：复用 AkshareFetcher 东财缓存、启用东财补丁、efinance 备选通道、可配置 `DAILY_PICKS_SPOT_RETRIES`
 - [改进] 每日选股数据完整性：`DAILY_PICKS_REQUIRE_FULL_SPOT` 禁止新浪降级扫描；`DAILY_PICKS_FAIL_OPEN` 默认 false（缺数据不放行）
+- [修复] 跟踪复盘页入池：预填 15 字以上默认理由、弹窗状态同步、提交前校验避免空 body 导致 422
+- [修复] GET `/stock-memory/track-pool` 路由误绑辅助函数导致列表/入池均报 body 缺失 422
+- [新功能] 每日选股默认启用 LLM 交叉复核：对照规则候选、环境快照与 data_gaps，缺失数据由模型说明而非编造
 
 - [新功能] Portfolio 从 `holdings_snapshot.json` 自动同步持仓（`POST /api/v1/portfolio/sync-holdings`），Web 持仓页打开即导入成交与快照
 - [新功能] 跟踪池 CRM 字段：`entry_reason`/目标价/止损/状态机；手动入池 15–60 字必填；自动入池默认仅 Momentum Top 2；每日选股页「加入跟踪池」；合并跟踪池至全量分析列表

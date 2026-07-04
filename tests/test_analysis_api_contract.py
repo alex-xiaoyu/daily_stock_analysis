@@ -1454,6 +1454,84 @@ class AnalysisApiContractTestCase(unittest.TestCase):
             notify=True,
         )
 
+    def test_unknown_api_post_returns_json_404_when_spa_fallback_registered(self) -> None:
+        if create_app is None:
+            self.skipTest("fastapi is not installed in this test environment")
+
+        from starlette.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            static_dir = Path(temp_dir)
+            (static_dir / "index.html").write_text("<html>spa</html>", encoding="utf-8")
+            app = create_app(static_dir=static_dir)
+            with TestClient(app) as client:
+                response = client.post(
+                    "/api/v1/analysis/stock-memory/unknown-batch-endpoint",
+                    json={"scope": "all"},
+                )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json().get("error"), "not_found")
+        self.assertIn("unknown-batch-endpoint", response.json().get("message", ""))
+
+    def test_track_pool_analysis_gaps_endpoints(self) -> None:
+        if create_app is None:
+            self.skipTest("fastapi is not installed in this test environment")
+
+        from fastapi.responses import JSONResponse
+        from starlette.testclient import TestClient
+
+        gaps_payload = {
+            "stale_days": 30,
+            "checked_at": "2026-05-26T00:00:00",
+            "pool_count": 2,
+            "covered_count": 1,
+            "missing_count": 1,
+            "missing": [
+                {
+                    "code": "002929",
+                    "name": "润建",
+                    "status": "holding",
+                    "source": "manual",
+                    "reason": "no_home_analysis",
+                    "detail": "",
+                }
+            ],
+            "missing_codes": ["002929"],
+        }
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            static_dir = Path(temp_dir)
+            (static_dir / "index.html").write_text("<html>spa</html>", encoding="utf-8")
+            app = create_app(static_dir=static_dir)
+            with patch(
+                "src.services.track_pool_analysis_gaps.list_track_pool_analysis_gaps",
+                return_value=gaps_payload,
+            ), patch(
+                "src.services.track_pool_analysis_gaps.list_active_track_pool_for_batch",
+                return_value={"codes": ["600519", "002929"]},
+            ), patch(
+                "api.v1.endpoints.analysis._handle_async_analysis_batch",
+                return_value=JSONResponse(
+                    status_code=202,
+                    content={
+                        "accepted": [{"task_id": "t1", "stock_code": "600519", "status": "pending"}],
+                        "duplicates": [],
+                        "message": "ok",
+                    },
+                ),
+            ):
+                with TestClient(app) as client:
+                    get_resp = client.get("/api/v1/analysis/stock-memory/analysis-gaps")
+                    post_resp = client.post(
+                        "/api/v1/analysis/stock-memory/analyze-gaps",
+                        json={"scope": "all", "notify": False, "force_refresh": True},
+                    )
+
+        self.assertEqual(get_resp.status_code, 200)
+        self.assertEqual(get_resp.json().get("missing_count"), 1)
+        self.assertEqual(post_resp.status_code, 202)
+
     def test_spa_fallback_returns_json_404_for_bare_api_path(self) -> None:
         if create_app is None:
             self.skipTest("fastapi is not installed in this test environment")

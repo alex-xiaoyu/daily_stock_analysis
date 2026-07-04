@@ -1107,6 +1107,77 @@ class TushareFetcher(BaseFetcher):
         
         # 获取为空或者接口调用失败，返回 None
         return None
+
+    def get_hot_stocks(
+        self,
+        n: int = 10,
+        date: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """
+        获取同花顺热股榜（Tushare ths_hot）。
+
+        Args:
+            n: 返回条数
+            date: 交易日，格式 YYYYMMDD；为空时自动取最近可用交易日
+        """
+        if self._api is None:
+            return None
+
+        query_date = (date or "").replace("-", "").strip()
+        if not query_date:
+            query_date = self.get_trade_time(early_time="00:00", late_time="22:30") or ""
+        if not query_date:
+            return None
+
+        logger.info("[Tushare] ts.pro_api().ths_hot 获取同花顺热股榜 trade_date=%s...", query_date)
+        try:
+            df = self._call_api_with_rate_limit(
+                "ths_hot",
+                trade_date=query_date,
+                market="热股",
+                is_new="Y",
+                fields=(
+                    "trade_date,ts_code,ts_name,rank,pct_change,current_price,"
+                    "concept,rank_reason,hot,rank_time"
+                ),
+            )
+        except Exception as e:
+            logger.warning("[Tushare] 获取同花顺热股榜失败: %s", e)
+            return None
+
+        if df is None or df.empty:
+            return None
+        if "rank" in df.columns:
+            df["rank"] = pd.to_numeric(df["rank"], errors="coerce")
+            df = df.sort_values("rank", kind="stable")
+
+        def _to_float(value: Any) -> Optional[float]:
+            try:
+                if pd.isna(value):
+                    return None
+                return float(value)
+            except Exception:
+                return None
+
+        rows: List[Dict[str, Any]] = []
+        for idx, (_, row) in enumerate(df.head(n).iterrows(), 1):
+            ts_code = str(row.get("ts_code") or "").strip()
+            rows.append(
+                {
+                    "rank": int(float(row.get("rank"))) if pd.notna(row.get("rank")) else idx,
+                    "code": normalize_stock_code(ts_code),
+                    "name": str(row.get("ts_name") or "").strip(),
+                    "price": _to_float(row.get("current_price")),
+                    "change_pct": _to_float(row.get("pct_change")),
+                    "concept": str(row.get("concept") or "").strip() or None,
+                    "rank_reason": str(row.get("rank_reason") or "").strip() or None,
+                    "hot": _to_float(row.get("hot")),
+                    "rank_time": str(row.get("rank_time") or "").strip() or None,
+                    "trade_date": str(row.get("trade_date") or query_date),
+                    "source": "同花顺热榜",
+                }
+            )
+        return rows
     
     
 

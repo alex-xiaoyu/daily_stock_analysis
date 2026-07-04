@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildHistoryEntryReason,
+  buildManualTrackPoolReason,
   isTrackPoolEligibleHistoryItem,
   uniqueTrackPoolHistoryItems,
 } from '../trackPoolReason';
@@ -17,6 +18,13 @@ const base: HistoryItem = {
 };
 
 describe('trackPoolReason batch helpers', () => {
+  it('builds manual track pool default reason', () => {
+    const reason = buildManualTrackPoolReason('600519', '贵州茅台');
+    expect(reason.length).toBeGreaterThanOrEqual(15);
+    expect(reason.length).toBeLessThanOrEqual(60);
+    expect(reason).toContain('600519');
+  });
+
   it('builds padded history entry reason', () => {
     const reason = buildHistoryEntryReason(base);
     expect(reason.length).toBeGreaterThanOrEqual(15);

@@ -67,8 +67,13 @@ class RunLoopResult:
     provider: str = ""
     models_used: List[str] = field(default_factory=list)
     error: Optional[str] = None
+    finish_reason: str = ""
     # Raw messages list at the end of the loop (callers may want to persist)
     messages: List[Dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def truncated(self) -> bool:
+        return self.finish_reason in ("length", "max_tokens")
 
     @property
     def model(self) -> str:
@@ -368,6 +373,7 @@ def run_agent_loop(
     thinking_labels: Optional[Dict[str, str]] = None,
     max_wall_clock_seconds: Optional[float] = None,
     tool_call_timeout_seconds: Optional[float] = None,
+    max_output_tokens: Optional[int] = None,
 ) -> RunLoopResult:
     """Execute the ReAct LLM ↔ tool loop.
 
@@ -466,6 +472,7 @@ def run_agent_loop(
             messages,
             tool_decls,
             timeout=remaining_timeout,
+            max_tokens=max_output_tokens,
         )
         provider_used = response.provider
         total_tokens += (response.usage or {}).get("total_tokens", 0)
@@ -584,6 +591,7 @@ def run_agent_loop(
                 models_used=models_used,
                 error=final_content if is_error else None,
                 messages=messages,
+                finish_reason=getattr(response, "finish_reason", "") or "",
             )
 
     # Max steps exceeded

@@ -22,7 +22,7 @@ import logging
 import re
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Union, Dict, Any
 
@@ -53,6 +53,11 @@ from api.v1.schemas.analysis import (
     TrackPoolItem,
     TrackPoolResponse,
     TrackPoolAddRequest,
+    TrackPoolAnalysisGapItem,
+    TrackPoolAnalysisGapsResponse,
+    TrackPoolAnalyzeGapsRequest,
+    TrackPoolAnalyzePoolRequest,
+    TrackPoolAnalyzePoolRequest,
     TrackPoolAddResponse,
     TrackPoolPatchRequest,
     DailyPicksPicksResponse,
@@ -753,12 +758,6 @@ def trigger_daily_picks(
 # POST /stock-memory - 触发跟踪池日复盘
 # ============================================================
 
-@router.get(
-    "/stock-memory/track-pool",
-    response_model=TrackPoolResponse,
-    summary="获取跟踪池列表",
-    description="读取 data/track_pool.json，用于 Web 展示当前跟踪标的。",
-)
 def _track_pool_item_from_dict(entry: Dict[str, Any]) -> TrackPoolItem:
     return TrackPoolItem(
         code=str(entry.get("code") or ""),
@@ -776,6 +775,12 @@ def _track_pool_item_from_dict(entry: Dict[str, Any]) -> TrackPoolItem:
     )
 
 
+@router.get(
+    "/stock-memory/track-pool",
+    response_model=TrackPoolResponse,
+    summary="获取跟踪池列表",
+    description="读取 data/track_pool.json，用于 Web 展示当前跟踪标的。",
+)
 def get_track_pool() -> TrackPoolResponse:
     from src.services.stock_memory import load_track_pool
 
@@ -972,6 +977,122 @@ def get_latest_stock_memory() -> StockMemoryLatestResponse:
         date=_stock_memory_date_from_path(path),
         filename=path.name,
     )
+
+
+@router.get(
+    "/stock-memory/analysis-gaps",
+    response_model=TrackPoolAnalysisGapsResponse,
+    summary="跟踪池未做首页分析的标的",
+    description=(
+        "对比 data/track_pool.json 与 analysis_history；"
+        "首页左侧历史只展示有全量分析记录的股票。"
+    ),
+)
+def get_track_pool_analysis_gaps(
+    stale_days: int = Query(30, ge=1, le=365, description="近 N 天无记录视为缺口"),
+) -> TrackPoolAnalysisGapsResponse:
+    from src.services.track_pool_analysis_gaps import list_track_pool_analysis_gaps
+
+    raw = list_track_pool_analysis_gaps(stale_days=stale_days)
+    missing = [
+        TrackPoolAnalysisGapItem(**m) for m in raw.get("missing") or []
+    ]
+    return TrackPoolAnalysisGapsResponse(
+        stale_days=int(raw.get("stale_days") or stale_days),
+        checked_at=raw.get("checked_at"),
+        pool_count=int(raw.get("pool_count") or 0),
+        covered_count=int(raw.get("covered_count") or 0),
+        missing_count=int(raw.get("missing_count") or 0),
+        missing=missing,
+        missing_codes=list(raw.get("missing_codes") or []),
+    )
+
+
+@router.post(
+    "/stock-memory/analyze-gaps",
+    response_model=BatchTaskAcceptedResponse,
+    status_code=202,
+    summary="一键分析跟踪池未覆盖标的",
+    description="对 analysis-gaps 返回的 missing_codes 批量提交首页分析任务。",
+)
+def analyze_track_pool_gaps(
+    body: TrackPoolAnalyzeGapsRequest,
+    config: Config = Depends(get_config_dep),
+) -> JSONResponse:
+    from src.services.track_pool_analysis_gaps import (
+        list_active_track_pool_for_batch,
+        list_track_pool_analysis_gaps,
+    )
+
+    _ = config
+    scope = (body.scope or "missing").strip().lower()
+    if scope == "all":
+        batch = list_active_track_pool_for_batch()
+        codes = list(batch.get("codes") or [])
+        if not codes:
+            empty = BatchTaskAcceptedResponse(
+                accepted=[],
+                duplicates=[],
+                message="跟踪池为空，无可分析标的",
+            )
+            return JSONResponse(status_code=200, content=empty.model_dump())
+    else:
+        gaps = list_track_pool_analysis_gaps(stale_days=body.stale_days)
+        codes = list(gaps.get("missing_codes") or [])
+        if not codes:
+            empty = BatchTaskAcceptedResponse(
+                accepted=[],
+                duplicates=[],
+                message="跟踪池标的均已有近期首页分析记录",
+            )
+            return JSONResponse(status_code=200, content=empty.model_dump())
+    req = AnalyzeRequest(
+        stock_codes=codes,
+        async_mode=True,
+        report_type=body.report_type,
+        force_refresh=body.force_refresh,
+        notify=body.notify,
+        selection_source="manual",
+    )
+    return _handle_async_analysis_batch(codes, req)
+
+
+@router.post(
+    "/stock-memory/analyze-pool",
+    response_model=BatchTaskAcceptedResponse,
+    status_code=202,
+    summary="一键分析跟踪池（首页全量报告）",
+    description="only_missing=true 时等同 analyze-gaps；false 时提交池内全部活跃标的。",
+)
+def analyze_track_pool_pool(
+    body: TrackPoolAnalyzePoolRequest,
+    config: Config = Depends(get_config_dep),
+) -> JSONResponse:
+    from src.services.stock_memory import get_active_track_pool_codes
+    from src.services.track_pool_analysis_gaps import list_track_pool_analysis_gaps
+
+    _ = config
+    if body.only_missing:
+        gaps = list_track_pool_analysis_gaps(stale_days=body.stale_days)
+        codes = list(gaps.get("missing_codes") or [])
+    else:
+        codes = get_active_track_pool_codes()
+    if not codes:
+        empty = BatchTaskAcceptedResponse(
+            accepted=[],
+            duplicates=[],
+            message="跟踪池为空或均已覆盖，无需提交分析",
+        )
+        return JSONResponse(status_code=200, content=empty.model_dump())
+    req = AnalyzeRequest(
+        stock_codes=codes,
+        async_mode=True,
+        report_type=body.report_type,
+        force_refresh=body.force_refresh,
+        notify=body.notify,
+        selection_source="manual",
+    )
+    return _handle_async_analysis_batch(codes, req)
 
 
 @router.post(

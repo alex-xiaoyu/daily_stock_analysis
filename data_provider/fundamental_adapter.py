@@ -606,6 +606,15 @@ class AkshareFundamentalAdapter:
                 result["institution"]["top10_holder_change"] = holder_change
                 result["source_chain"].append(f"top10:{top10_source}")
 
+        nb = self.get_northbound_holding(stock_code)
+        if isinstance(nb, dict) and nb.get("status") == "partial":
+            result["institution"]["northbound"] = {
+                k: nb.get(k)
+                for k in ("hold_ratio", "hold_shares", "hold_market_value")
+                if nb.get(k) is not None
+            }
+            result["source_chain"].extend(nb.get("source_chain") or [])
+
         has_content = bool(result["growth"] or result["earnings"] or result["institution"])
         result["status"] = "partial" if has_content else "not_supported"
         return result
@@ -667,7 +676,100 @@ class AkshareFundamentalAdapter:
                 result["source_chain"].append(f"capital_sector:{sector_source}")
 
         has_content = bool(result["stock_flow"] or result["sector_rankings"]["top"] or result["sector_rankings"]["bottom"])
+        if not result["stock_flow"]:
+            try:
+                from data_provider.adata_bridge import (
+                    fetch_capital_flow_daily,
+                    is_adata_available,
+                    parse_capital_flow_summary,
+                )
+
+                if is_adata_available():
+                    adf = fetch_capital_flow_daily(stock_code, days=15)
+                    summary = parse_capital_flow_summary(adf)
+                    if summary.get("main_net_inflow") is not None:
+                        result["stock_flow"] = summary
+                        result["source_chain"].append("capital_stock:adata")
+                        has_content = True
+            except Exception as exc:
+                result["errors"].append(f"adata_capital_flow:{exc}")
+
+        if not result["stock_flow"]:
+            try:
+                from data_provider.eastmoney_skill_bridge import (
+                    fetch_fund_flow_via_browser,
+                    fund_flow_to_stock_flow_payload,
+                    is_eastmoney_skill_browser_enabled,
+                )
+
+                if is_eastmoney_skill_browser_enabled():
+                    br = fetch_fund_flow_via_browser(stock_code)
+                    if br.get("success"):
+                        payload = fund_flow_to_stock_flow_payload(br)
+                        if payload.get("main_net_ratio_pct") is not None or payload.get(
+                            "main_net_inflow_text"
+                        ):
+                            result["stock_flow"] = payload
+                            result["source_chain"].append("capital_stock:eastmoney_skill_browser")
+                            has_content = True
+            except Exception as exc:
+                result["errors"].append(f"eastmoney_skill_browser:{exc}")
+
+        if not result["stock_flow"]:
+            try:
+                from data_provider.tushare_moneyflow import fetch_moneyflow_summary
+
+                ts_flow = fetch_moneyflow_summary(stock_code)
+                if ts_flow.get("status") == "partial" and ts_flow.get("main_net_inflow") is not None:
+                    result["stock_flow"] = {
+                        "main_net_inflow": ts_flow.get("main_net_inflow"),
+                        "main_net_ratio_pct": ts_flow.get("main_net_ratio_pct"),
+                        "inflow_5d": ts_flow.get("inflow_5d"),
+                        "unit": ts_flow.get("unit"),
+                        "trade_date": ts_flow.get("trade_date"),
+                    }
+                    result["source_chain"].append("capital_stock:tushare_moneyflow")
+                    has_content = True
+            except Exception as exc:
+                result["errors"].append(f"tushare_moneyflow:{exc}")
+
         result["status"] = "partial" if has_content else "not_supported"
+        return result
+
+    def get_northbound_holding(self, stock_code: str) -> Dict[str, Any]:
+        """北向持股（AkShare stock_hsgt_*，fail-open）。"""
+        result: Dict[str, Any] = {
+            "status": "not_supported",
+            "hold_ratio": None,
+            "hold_shares": None,
+            "hold_market_value": None,
+            "source_chain": [],
+            "errors": [],
+        }
+        code = _normalize_code(stock_code)
+        df, source, errors = self._call_df_candidates([
+            ("stock_hsgt_individual_em", {"symbol": code}),
+            ("stock_hsgt_hold_stock_em", {"symbol": code, "indicator": "今日排行"}),
+        ])
+        result["errors"].extend(errors)
+        if df is not None and not df.empty:
+            row = _extract_latest_row(df, code)
+            if row is not None:
+                result["hold_ratio"] = _safe_float(
+                    _pick_by_keywords(row, ["持股占比", "占流通股", "占比", "比例"])
+                )
+                result["hold_shares"] = _safe_float(
+                    _pick_by_keywords(row, ["持股数量", "持股数", "持股市值", "数量"])
+                )
+                result["hold_market_value"] = _safe_float(
+                    _pick_by_keywords(row, ["持股市值", "市值", "市值(元)"])
+                )
+                if any(
+                    result.get(k) is not None
+                    for k in ("hold_ratio", "hold_shares", "hold_market_value")
+                ):
+                    result["status"] = "partial"
+                    result["source_chain"].append(f"northbound:{source}")
         return result
 
     def get_dragon_tiger_flag(self, stock_code: str, lookback_days: int = 20) -> Dict[str, Any]:

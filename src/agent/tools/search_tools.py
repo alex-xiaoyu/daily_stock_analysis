@@ -205,7 +205,46 @@ search_comprehensive_intel_tool = ToolDefinition(
 )
 
 
+def _handle_search_sector_news(keyword: str, days: int = 3) -> dict:
+    """按板块/题材关键词搜索同花顺本地快讯。"""
+    from src.services.ths_realtime_news_store import search_news_by_keyword
+
+    try:
+        days_i = max(1, min(int(days), 7))
+    except (TypeError, ValueError):
+        days_i = 3
+    return search_news_by_keyword(keyword, days=days_i, max_items=8)
+
+
+search_sector_news_tool = ToolDefinition(
+    name="search_sector_news",
+    description=(
+        "Search THS 7x24 flash news by sector/theme keyword (not stock code). "
+        "Use for market/sector analysis: e.g. keyword='电力', '房地产', '人形机器人', '上证指数'. "
+        "Returns titles, dates, driver_type (政策/业绩/事件/资金/行业动态). "
+        "Call for each important Top sector when sector_news_drivers is empty."
+    ),
+    parameters=[
+        ToolParameter(
+            name="keyword",
+            type="string",
+            description="Sector or theme keyword in Chinese, e.g. '电力', '玻璃基板'",
+        ),
+        ToolParameter(
+            name="days",
+            type="integer",
+            description="Look back days (1-7, default 3)",
+            required=False,
+            default=3,
+        ),
+    ],
+    handler=_handle_search_sector_news,
+    category="search",
+)
+
+
 ALL_SEARCH_TOOLS = [
     search_stock_news_tool,
+    search_sector_news_tool,
     search_comprehensive_intel_tool,
 ]

@@ -15,6 +15,7 @@
 """
 
 import logging
+import os
 import time
 from threading import RLock
 from dataclasses import dataclass, field
@@ -424,10 +425,20 @@ class CircuitBreaker:
                 self._states.clear()
 
 
-# 全局熔断器实例（实时行情专用）
+def _env_circuit_cooldown_seconds(default: float = 300.0) -> float:
+    raw = (os.getenv("CIRCUIT_BREAKER_COOLDOWN") or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+# 全局熔断器实例（实时行情专用）；冷却秒数见 CIRCUIT_BREAKER_COOLDOWN（与 src/config 一致）
 _realtime_circuit_breaker = CircuitBreaker(
     failure_threshold=3,      # 连续失败3次熔断
-    cooldown_seconds=300.0,   # 冷却5分钟
+    cooldown_seconds=_env_circuit_cooldown_seconds(300.0),
     half_open_max_calls=1
 )
 

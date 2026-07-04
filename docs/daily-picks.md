@@ -25,7 +25,7 @@
 |------|------------|----------|
 | 输入 | 你配置的 `STOCK_LIST` | **全市场**流动性 Top N（大盘/板块/技术面过滤，与持仓无关） |
 | 输出 | 每只深度报告、持仓次日操作等 | 候选表 + 简要介入/止损 |
-| LLM | 深度分析，偏「观望」正常 | 可选 `DAILY_PICKS_LLM_REVIEW` 二次点评 |
+| LLM | 规则初筛 + **模型交叉复核**（默认开） | `DAILY_PICKS_LLM_ENABLED`；对照环境、标注数据缺口 |
 | 默认 | 开启 | **关闭**（`DAILY_PICKS_ENABLED=false`） |
 
 ## 模式一键切换（推荐）
@@ -103,7 +103,9 @@ DAILY_PICKS_MIN_AMOUNT_YI=0.5
 DAILY_PICKS_WORKERS=2
 
 # 可选：对 Top 候选做 LLM 补充点评（额外 Token）
-DAILY_PICKS_LLM_REVIEW=false
+DAILY_PICKS_LLM_ENABLED=true
+DAILY_PICKS_LLM_MAX_WINRATE=10
+DAILY_PICKS_LLM_MAX_MOMENTUM=8
 
 # 胜率优先：大盘 + 板块 + 主力资金流（默认 false，与旧版兼容）
 DAILY_PICKS_REQUIRE_MARKET_UPTREND=false
@@ -130,18 +132,32 @@ DAILY_PICKS_MIN_INFLOW_5D=0
 
 **数据完整性（默认严格）**
 
-- `DAILY_PICKS_REQUIRE_FULL_SPOT=true`：全市场现货须来自东财/efinance（含换手率），**新浪降级会直接中止**，不生成无参考价值的报告。
+- `DAILY_PICKS_REQUIRE_FULL_SPOT=true`：全市场现货须含换手率；拉取顺序为 **缓存 → 代码表+腾讯批量 → adata → 东财 → efinance → 新浪**。东财 `push2` 被代理拦截时，默认用腾讯批量行情（`DAILY_PICKS_SPOT_TENCENT_BATCH=true`）；**仅新浪现货（无换手率）在 require_full 时会中止**。
 - `DAILY_PICKS_MIN_SPOT_ROWS=1500`：现货行数过少视为未拉全市场，中止任务。
 - `DAILY_PICKS_FAIL_OPEN=false`（默认）：板块/资金流等数据缺失时**不放行**该条过滤，避免「缺数据却当通过」。
 
 仅本地调试可设 `DAILY_PICKS_REQUIRE_FULL_SPOT=false` 或 `DAILY_PICKS_FAIL_OPEN=true`。
 
+### 模型交叉复核（默认开启）
+
+流程：**量化规则初筛** → 取通过池前 N 只送 **LLM** → 报告增加「模型交叉复核」章节。
+
+模型需完成：
+
+1. 对照 `data_gaps`（现货来源、缺换手率、指数/板块/资金缺失等）说明影响，**禁止编造**未提供字段。
+2. 对保守表、强势表分别：是否同意规则、主要风险、数据不足时的明确表述。
+3. 每表 Top3 优先级（可与规则排序不同）。
+4. 明日整体宜开仓 / 观望。
+
+关闭：`DAILY_PICKS_LLM_ENABLED=false`（仅保留规则表）。未配置 API 时会降级提示，不阻断报告生成。
+
 ### 全市场现货拉取失败（东财）如何缓解
 
-每日选股拉全市场时顺序为：**主流程东财缓存** → **AkShare 东财** → **efinance** → **新浪**。
+每日选股拉全市场时顺序为：**主流程东财缓存** → **代码表+腾讯批量** → **adata** → **东财/efinance** → **新浪**。
 
 | 手段 | 配置 / 行为 |
 |------|-------------|
+| 腾讯批量（推荐） | 默认 `DAILY_PICKS_SPOT_TENCENT_BATCH=true`；东财全挂时仍可扫全市场 |
 | 东财补丁 | `ENABLE_EASTMONEY_PATCH=true`（降低限流断连） |
 | 复用缓存 | 先跑过首页单股分析或任意东财实时行情后，选股会复用 20 分钟内缓存，少打一次 push2 |
 | 重试 | `DAILY_PICKS_SPOT_RETRIES=4`（默认 4，间隔递增） |
@@ -169,6 +185,27 @@ python main.py --no-daily-picks
 
 - `reports/daily_picks_YYYYMMDD.md` — 独立选股报告
 - 若当日已有 `reports/report_YYYYMMDD.md`，会**追加**选股板块
+- `data/daily_picks_history.json` — 选股快照；目标交易日收盘后写入 `outcome`（次日验证）
+
+## 次日自动验证（默认开启）
+
+跑选股前（或单独命令）会回填**已收盘目标交易日**的推荐结果，无需手动画表。
+
+| 项 | 说明 |
+|----|------|
+| 触发 | `DAILY_PICKS_AUTO_VALIDATE=true`（默认）；每次 `run_daily_picks` / `--daily-picks` 前自动执行 |
+| 仅验证 | `python main.py --daily-picks-validate` |
+| 数据 | 目标日开盘/收盘 vs 推荐日昨收；跳空落入「不买/可买/超预期/禁追」 |
+| 纪律胜率 | 仅统计落入「可买/超预期」后的**日内** (收-开)/开；禁追/不买不计入 |
+| 报告 | 「历史复盘」+「上一交易日推荐验证」表 |
+
+关闭自动验证：`DAILY_PICKS_AUTO_VALIDATE=false`。
+
+**午盘/盘中**：目标交易日尚未收盘时，若仍在交易时段，会用**实时行情**写入 `outcome.status=partial`（盘中快照）；收盘后再次运行会覆盖为 `complete`（正式收盘 K 线）。
+
+```bash
+python main.py --daily-picks-validate   # 盘中也会对比「今日」推荐
+```
 
 ## 风险提示（必读）
 

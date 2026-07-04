@@ -86,13 +86,27 @@ def get_previous_pick_codes(before_date: Optional[str] = None) -> List[str]:
     return codes
 
 
+def save_history_with_outcomes(history: List[Dict[str, Any]]) -> None:
+    """写入完整历史（含 outcome 字段）。"""
+    history = sorted(history, key=lambda x: x.get("date", ""))
+    if len(history) > 120:
+        history = history[-120:]
+    try:
+        _history_path().write_text(
+            json.dumps(history, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.warning("[每日选股] 写入历史失败: %s", exc)
+
+
 def format_history_summary_lines() -> List[str]:
-    """简要历史统计说明（样本不足时提示）。"""
+    """简要历史统计说明（含自动次日验证摘要）。"""
+    from src.services.daily_picks_validation import format_validation_summary_lines
+
     history = load_history()
-    if len(history) < 3:
-        return [
-            "- 历史命中率：样本不足（需累计至少 3 个交易日选股记录后统计）",
-        ]
+    if len(history) < 1:
+        return ["- 尚无选股历史记录"]
     lines = [f"- 已记录 {len(history)} 个交易日选股快照（见 `data/daily_picks_history.json`）"]
-    lines.append("- 后续可基于该文件回填 7/14/30 日涨跌，做胜率与盈亏比复盘")
+    lines.extend(format_validation_summary_lines())
     return lines

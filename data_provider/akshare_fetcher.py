@@ -868,14 +868,17 @@ class AkshareFetcher(BaseFetcher):
                         logger.info(f"[API错误] ak.stock_zh_a_spot_em 获取失败 (attempt {attempt}/2): {e}")
                         time.sleep(min(2 ** attempt, 5))
 
-                # 更新缓存：成功缓存数据；失败也缓存空数据，避免同一轮任务对同一接口反复请求
                 if df is None:
                     logger.info(f"[API错误] ak.stock_zh_a_spot_em 最终失败: {last_error}")
                     circuit_breaker.record_failure(source_key, str(last_error))
                     df = pd.DataFrame()
-                _realtime_cache['data'] = df
-                _realtime_cache['timestamp'] = current_time
-                logger.info(f"[缓存更新] A股实时行情(东财) 缓存已刷新，TTL={_realtime_cache['ttl']}s")
+                # 仅缓存非空全市场表；失败不写空缓存，避免污染每日选股/后续单股
+                if df is not None and not df.empty:
+                    _realtime_cache['data'] = df
+                    _realtime_cache['timestamp'] = current_time
+                    logger.info(f"[缓存更新] A股实时行情(东财) 缓存已刷新，TTL={_realtime_cache['ttl']}s")
+                elif df is not None:
+                    logger.warning("[缓存跳过] 东财全市场现货为空，不写入模块缓存")
 
             if df is None or df.empty:
                 logger.info(f"[实时行情] A股实时行情数据为空，跳过 {stock_code}")
@@ -1474,7 +1477,16 @@ class AkshareFetcher(BaseFetcher):
         if _is_etf_code(stock_code):
             logger.debug(f"[API跳过] {stock_code} 是 ETF/指数，无筹码分布数据")
             return None
-        
+
+        from .miniracer_probe import is_miniracer_usable
+
+        if not is_miniracer_usable():
+            logger.info(
+                "[API跳过] %s 东财筹码：本机 MiniRacer 不可用，交由 Tushare 等数据源",
+                stock_code,
+            )
+            return None
+
         try:
             # 防封禁策略
             self._set_random_user_agent()
@@ -1592,6 +1604,7 @@ class AkshareFetcher(BaseFetcher):
             "399001": ("sz399001", "深证成指"),
             "399006": ("sz399006", "创业板指"),
             "000688": ("sh000688", "科创50"),
+            "899050": ("bj899050", "北证50"),
             "000016": ("sh000016", "上证50"),
             "000300": ("sh000300", "沪深300"),
         }
@@ -1618,6 +1631,7 @@ class AkshareFetcher(BaseFetcher):
                 amplitude = safe_float(item.get("振幅", 0))
                 if amplitude == 0.0 and prev_close > 0:
                     amplitude = (high - low) / prev_close * 100
+                volume_ratio = safe_float(item.get("量比", 0))
                 results.append(
                     {
                         "code": legacy_code,
@@ -1632,6 +1646,7 @@ class AkshareFetcher(BaseFetcher):
                         "volume": safe_float(item.get("成交量", 0)),
                         "amount": safe_float(item.get("成交额", 0)),
                         "amplitude": amplitude,
+                        "volume_ratio": volume_ratio if volume_ratio > 0 else None,
                     }
                 )
             return results
@@ -1895,7 +1910,11 @@ class AkshareFetcher(BaseFetcher):
             logger.warning(f"[Akshare] 获取概念排行失败: {e}")
             return None
 
-    def get_hot_stocks(self, n: int = 10) -> Optional[List[Dict[str, Any]]]:
+    def get_hot_stocks(
+        self,
+        n: int = 10,
+        date: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
         """获取人气股榜，按免配置热榜数据源降级。"""
         import akshare as ak
 

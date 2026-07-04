@@ -87,17 +87,17 @@ def _normalize_history_days(days: Any) -> Tuple[int, Dict[str, Any]]:
     return effective_days, metadata
 
 
+def _digits_only(code: str) -> str:
+    d = "".join(ch for ch in str(code or "") if ch.isdigit())
+    return d[-6:].zfill(6) if d else ""
+
+
 def _history_code_candidates(stock_code: str) -> Tuple[List[str], str]:
     """Return cache lookup candidates plus canonical write code."""
-    from data_provider.base import canonical_stock_code, normalize_stock_code
+    from src.core.cn_index_codes import history_lookup_candidates
 
-    raw_code = str(stock_code or "").strip()
-    normalized_code = canonical_stock_code(normalize_stock_code(raw_code))
-    candidates: List[str] = []
-    for candidate in (canonical_stock_code(raw_code), normalized_code):
-        if candidate and candidate not in candidates:
-            candidates.append(candidate)
-    return candidates, normalized_code
+    candidates, canonical, _kind = history_lookup_candidates(stock_code)
+    return candidates, canonical
 
 
 def _append_history_metadata(response: dict, metadata: Dict[str, Any]) -> dict:
@@ -289,6 +289,31 @@ get_realtime_quote_tool = ToolDefinition(
 
 def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     """Get daily OHLCV history data."""
+    from src.core.cn_index_codes import (
+        CN_INDEX_SPECS,
+        classify_instrument,
+        is_plausible_index_close,
+    )
+
+    raw = (stock_code or "").strip()
+    upper = raw.upper()
+    if raw in ("000001", "上证指数", "上证综指", "沪指") or upper in (
+        "SH000001",
+        "1A0001",
+    ):
+        return {
+            "error": (
+                "上证指数不可通过 get_daily_history('000001') 拉取（会误用平安银行"
+                "个股 K 线，收盘价约 10 元级）。分析大盘请调用 get_market_facts()。"
+            ),
+            "hint": "大盘用 get_market_facts；平安银行用 000001.SZ；其他个股用 6 位代码。",
+        }
+    if classify_instrument(raw) == "index":
+        return {
+            "error": "指数历史请使用 get_market_facts()，不要用 get_daily_history。",
+            "hint": f"已识别为指数代码: {raw}",
+        }
+
     effective_days, metadata = _normalize_history_days(days)
 
     from src.services.history_loader import load_history_df
@@ -323,6 +348,38 @@ def _handle_get_daily_history(stock_code: str, days: int = 60) -> dict:
     for r in records:
         if "date" in r:
             r["date"] = str(r["date"])
+
+    if records and classify_instrument(stock_code) == "index":
+        try:
+            last_close = float(records[-1].get("close") or 0)
+        except (TypeError, ValueError):
+            last_close = 0.0
+        if not is_plausible_index_close(last_close):
+            return _append_history_metadata(
+                {
+                    "error": (
+                        f"指数 {stock_code} 收盘价 {last_close} 不合理（疑似个股数据）。"
+                        "请改用 get_market_facts()。"
+                    ),
+                },
+                metadata,
+            )
+
+    if records and _digits_only(stock_code) in CN_INDEX_SPECS:
+        try:
+            last_close = float(records[-1].get("close") or 0)
+        except (TypeError, ValueError):
+            last_close = 0.0
+        if not is_plausible_index_close(last_close):
+            return _append_history_metadata(
+                {
+                    "error": (
+                        "该代码路径返回了个股级价格，不能用于上证指数分析。"
+                        "请调用 get_market_facts()。"
+                    ),
+                },
+                metadata,
+            )
 
     response_code = stock_code
     if source == "db_cache" and records:

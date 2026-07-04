@@ -13,6 +13,7 @@ A股自选股智能分析系统 - AI分析层
 import json
 import logging
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ from src.config import (
     get_api_keys_for_model,
     get_config,
     get_configured_llm_models,
+    get_effective_litellm_models_to_try,
+    get_effective_litellm_primary_model,
     resolve_news_window_days,
 )
 from src.llm.generation_params import apply_litellm_generation_params
@@ -2060,7 +2063,7 @@ class GeminiAnalyzer:
                 self._router = Router(
                     model_list=model_list,
                     routing_strategy="simple-shuffle",
-                    num_retries=2,
+                    num_retries=4,
                 )
             except TypeError:
                 logger.debug("Analyzer LLM: Router constructor signature not compatible; fallback to direct mode")
@@ -2105,7 +2108,7 @@ class GeminiAnalyzer:
                 self._router = Router(
                     model_list=legacy_model_list,
                     routing_strategy="simple-shuffle",
-                    num_retries=2,
+                    num_retries=4,
                 )
             except TypeError:
                 logger.debug("Analyzer LLM: Legacy Router constructor signature not compatible; using legacy model_list fallback")
@@ -2142,13 +2145,24 @@ class GeminiAnalyzer:
         effective_kwargs = dict(call_kwargs)
         if use_channel_router and self._router and model in router_model_names:
             return self._router.completion(**effective_kwargs)
-        if self._router and model == config.litellm_model and not use_channel_router:
+        effective_primary = get_effective_litellm_primary_model(config) or (
+            (config.litellm_model or "").strip()
+        )
+        if self._router and model == effective_primary and not use_channel_router:
             return self._router.completion(**effective_kwargs)
 
         keys = get_api_keys_for_model(model, config)
         if keys:
             effective_kwargs["api_key"] = keys[0]
         effective_kwargs.update(extra_litellm_params(model, config))
+        if "timeout" not in effective_kwargs:
+            try:
+                effective_kwargs["timeout"] = max(
+                    30,
+                    int(os.getenv("LLM_REQUEST_TIMEOUT", "180")),
+                )
+            except (TypeError, ValueError):
+                effective_kwargs["timeout"] = 180
         return litellm.completion(**effective_kwargs)
 
     def _normalize_usage(self, usage_obj: Any) -> Dict[str, Any]:
@@ -2350,8 +2364,7 @@ class GeminiAnalyzer:
         )
         requested_temperature = generation_config.get('temperature', 0.7)
 
-        models_to_try = [config.litellm_model] + (config.litellm_fallback_models or [])
-        models_to_try = [m for m in models_to_try if m]
+        models_to_try = get_effective_litellm_models_to_try(config)
 
         use_channel_router = self._has_channel_config(config)
 
@@ -2361,10 +2374,13 @@ class GeminiAnalyzer:
         last_usage: Dict[str, Any] = {}
         effective_system_prompt = system_prompt or self.TEXT_SYSTEM_PROMPT
         router_model_names = set(get_configured_llm_models(config.llm_model_list))
+        effective_primary = get_effective_litellm_primary_model(config) or (
+            (config.litellm_model or "").strip()
+        )
         for model in models_to_try:
             recovery_model_list = config.llm_model_list
             legacy_router_model_list = getattr(self, "_legacy_router_model_list", None) or []
-            if legacy_router_model_list and model == config.litellm_model and not use_channel_router:
+            if legacy_router_model_list and model == effective_primary and not use_channel_router:
                 recovery_model_list = legacy_router_model_list
 
             try:
@@ -2382,7 +2398,7 @@ class GeminiAnalyzer:
                     call_kwargs["extra_body"] = extra
                 uses_router = (
                     (use_channel_router and self._router and model in router_model_names)
-                    or (self._router and model == config.litellm_model and not use_channel_router)
+                    or (self._router and model == effective_primary and not use_channel_router)
                 )
                 if not uses_router:
                     try:
